@@ -6,6 +6,7 @@
 # Env:   VERSION   marketing version (default: latest git tag without "v", else 0.1.0)
 #        CONFIG    release (default) or debug
 #        OUT_DIR   output directory (default: build)
+#        SWIFT_BUILD_FLAGS  extra flags for swift build (Homebrew passes --disable-sandbox)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -23,8 +24,10 @@ fi
 BUILD_NUMBER="$(git rev-list --count HEAD 2>/dev/null || echo 1)"
 
 echo "==> swift build -c $CONFIG (version $VERSION, build $BUILD_NUMBER)"
-swift build -c "$CONFIG" --product Unpair
-BIN_DIR="$(swift build -c "$CONFIG" --show-bin-path)"
+# shellcheck disable=SC2086
+swift build -c "$CONFIG" --product Unpair ${SWIFT_BUILD_FLAGS:-}
+# shellcheck disable=SC2086
+BIN_DIR="$(swift build -c "$CONFIG" ${SWIFT_BUILD_FLAGS:-} --show-bin-path)"
 
 APP="$OUT_DIR/Unpair.app"
 echo "==> assembling $APP"
