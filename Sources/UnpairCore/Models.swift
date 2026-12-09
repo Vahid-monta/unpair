@@ -1,0 +1,235 @@
+import Foundation
+
+/// Broad category of a Bluetooth device. Decides which triggers and actions make sense.
+public enum DeviceKind: String, Codable, Sendable, CaseIterable {
+    case audio
+    case input
+    case other
+
+    /// Classifies a device from its Bluetooth Class of Device value.
+    /// Major class lives in bits 8...12: 0x04 is Audio/Video, 0x05 is Peripheral (keyboard, mouse, gamepad).
+    public static func from(classOfDevice cod: UInt32) -> DeviceKind {
+        switch (cod >> 8) & 0x1F {
+        case 0x04: return .audio
+        case 0x05: return .input
+        default: return .other
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .audio: return "Audio"
+        case .input: return "Input device"
+        case .other: return "Other"
+        }
+    }
+}
+
+/// Normalizes a Bluetooth address to lowercase, dash separated ("38-18-4c-e9-eb-2c").
+public func normalizeAddress(_ address: String) -> String {
+    address.lowercased().replacingOccurrences(of: ":", with: "-")
+}
+
+/// A daily time window in minutes since midnight. Wraps past midnight when end < start.
+public struct TimeWindow: Codable, Equatable, Sendable {
+    public var startMinute: Int
+    public var endMinute: Int
+
+    public init(startMinute: Int, endMinute: Int) {
+        self.startMinute = startMinute
+        self.endMinute = endMinute
+    }
+
+    public func contains(minuteOfDay m: Int) -> Bool {
+        if startMinute == endMinute { return true }
+        if startMinute < endMinute { return m >= startMinute && m < endMinute }
+        return m >= startMinute || m < endMinute
+    }
+
+    public static func label(_ minute: Int) -> String {
+        String(format: "%02d:%02d", minute / 60, minute % 60)
+    }
+}
+
+/// How enabled triggers combine.
+public enum TriggerMatch: String, Codable, Sendable, CaseIterable {
+    /// Every enabled trigger must hold (default for headphones: idle AND silent).
+    case all
+    /// Any enabled trigger is enough (default for input devices: lid closed OR screen locked).
+    case any
+}
+
+public struct Triggers: Codable, Equatable, Sendable {
+    public var macIdle: Bool
+    public var noAudio: Bool
+    public var lidClosed: Bool
+    public var screenLocked: Bool
+
+    public init(macIdle: Bool = false, noAudio: Bool = false, lidClosed: Bool = false, screenLocked: Bool = false) {
+        self.macIdle = macIdle
+        self.noAudio = noAudio
+        self.lidClosed = lidClosed
+        self.screenLocked = screenLocked
+    }
+
+    public var isEmpty: Bool { !(macIdle || noAudio || lidClosed || screenLocked) }
+}
+
+public enum RulePreset: String, Codable, Sendable, CaseIterable {
+    case audio
+    case input
+    case other
+
+    public var displayName: String {
+        switch self {
+        case .audio: return "Headphones / Speakers"
+        case .input: return "Keyboard / Mouse / Trackpad"
+        case .other: return "Other device"
+        }
+    }
+
+    public static func `default`(for kind: DeviceKind) -> RulePreset {
+        switch kind {
+        case .audio: return .audio
+        case .input: return .input
+        case .other: return .other
+        }
+    }
+}
+
+public struct DeviceRule: Codable, Equatable, Sendable {
+    public static let idleChoices = [5, 10, 15, 30]
+
+    public var triggers: Triggers
+    public var match: TriggerMatch
+    /// Threshold for the "Mac idle" and "no audio" triggers.
+    public var idleMinutes: Int
+    /// When set, the rule only fires inside this window.
+    public var timeWindow: TimeWindow?
+    public var disconnect: Bool
+    public var muteOutput: Bool
+    public var reconnectOnUnlock: Bool
+
+    public init(
+        triggers: Triggers,
+        match: TriggerMatch = .all,
+        idleMinutes: Int = 5,
+        timeWindow: TimeWindow? = nil,
+        disconnect: Bool = true,
+        muteOutput: Bool = false,
+        reconnectOnUnlock: Bool = false
+    ) {
+        self.triggers = triggers
+        self.match = match
+        self.idleMinutes = idleMinutes
+        self.timeWindow = timeWindow
+        self.disconnect = disconnect
+        self.muteOutput = muteOutput
+        self.reconnectOnUnlock = reconnectOnUnlock
+    }
+
+    public static func preset(_ preset: RulePreset) -> DeviceRule {
+        switch preset {
+        case .audio:
+            return DeviceRule(triggers: Triggers(macIdle: true, noAudio: true), match: .all,
+                              idleMinutes: 5, disconnect: true, muteOutput: true)
+        case .input:
+            return DeviceRule(triggers: Triggers(lidClosed: true, screenLocked: true), match: .any,
+                              disconnect: true, reconnectOnUnlock: true)
+        case .other:
+            return DeviceRule(triggers: Triggers(macIdle: true), match: .all, idleMinutes: 15, disconnect: true)
+        }
+    }
+
+    public static func defaultRule(for kind: DeviceKind) -> DeviceRule {
+        preset(.default(for: kind))
+    }
+
+    /// Removes options that are unsafe or meaningless for the device kind.
+    /// Input devices never use the idle trigger (you could not wake the Mac with them),
+    /// and only audio devices get "no audio" or "mute".
+    public func sanitized(for kind: DeviceKind) -> DeviceRule {
+        var r = self
+        if kind != .audio {
+            r.triggers.noAudio = false
+            r.muteOutput = false
+        }
+        if kind == .input {
+            r.triggers.macIdle = false
+        }
+        if !r.triggers.lidClosed && !r.triggers.screenLocked {
+            r.reconnectOnUnlock = false
+        }
+        r.idleMinutes = max(1, r.idleMinutes)
+        return r
+    }
+
+    // Tolerant decoding so older config files keep loading as fields are added.
+    enum CodingKeys: String, CodingKey {
+        case triggers, match, idleMinutes, timeWindow, disconnect, muteOutput, reconnectOnUnlock
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        triggers = try c.decodeIfPresent(Triggers.self, forKey: .triggers) ?? Triggers()
+        match = try c.decodeIfPresent(TriggerMatch.self, forKey: .match) ?? .all
+        idleMinutes = try c.decodeIfPresent(Int.self, forKey: .idleMinutes) ?? 5
+        timeWindow = try c.decodeIfPresent(TimeWindow.self, forKey: .timeWindow)
+        disconnect = try c.decodeIfPresent(Bool.self, forKey: .disconnect) ?? true
+        muteOutput = try c.decodeIfPresent(Bool.self, forKey: .muteOutput) ?? false
+        reconnectOnUnlock = try c.decodeIfPresent(Bool.self, forKey: .reconnectOnUnlock) ?? false
+    }
+}
+
+/// A device the user has configured. Kept even when it is managed = false so the rule survives toggling.
+public struct ManagedDevice: Codable, Equatable, Sendable {
+    public var address: String
+    public var name: String
+    public var kind: DeviceKind
+    public var managed: Bool
+    public var rule: DeviceRule
+
+    public init(address: String, name: String, kind: DeviceKind, managed: Bool, rule: DeviceRule? = nil) {
+        self.address = normalizeAddress(address)
+        self.name = name
+        self.kind = kind
+        self.managed = managed
+        self.rule = (rule ?? DeviceRule.defaultRule(for: kind)).sanitized(for: kind)
+    }
+}
+
+public struct AppConfig: Codable, Equatable, Sendable {
+    public static let currentVersion = 1
+
+    public var version: Int
+    /// Keyed by normalized address.
+    public var devices: [String: ManagedDevice]
+    public var pausedUntil: Date?
+    public var checkIntervalSeconds: Double
+
+    public init(devices: [String: ManagedDevice] = [:], pausedUntil: Date? = nil, checkIntervalSeconds: Double = 30) {
+        self.version = AppConfig.currentVersion
+        self.devices = devices
+        self.pausedUntil = pausedUntil
+        self.checkIntervalSeconds = checkIntervalSeconds
+    }
+
+    public func isPaused(at now: Date) -> Bool {
+        guard let until = pausedUntil else { return false }
+        return until > now
+    }
+
+    public func device(_ address: String) -> ManagedDevice? {
+        devices[normalizeAddress(address)]
+    }
+
+    enum CodingKeys: String, CodingKey { case version, devices, pausedUntil, checkIntervalSeconds }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? AppConfig.currentVersion
+        devices = try c.decodeIfPresent([String: ManagedDevice].self, forKey: .devices) ?? [:]
+        pausedUntil = try c.decodeIfPresent(Date.self, forKey: .pausedUntil)
+        checkIntervalSeconds = try c.decodeIfPresent(Double.self, forKey: .checkIntervalSeconds) ?? 30
+    }
+}
