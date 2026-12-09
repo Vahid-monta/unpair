@@ -8,6 +8,11 @@ It never turns Bluetooth off. It only drops the links you pick, so Find My, Appl
 brew install vahid-almasi/tap/unpair && unpair-install
 ```
 
+<p align="center">
+  <img src="docs/menubar-popover.png" width="360" alt="Unpair menu bar popover listing paired Bluetooth devices">
+  <img src="docs/settings-device.png" width="480" alt="Per-device rule editor">
+</p>
+
 ## Why this exists
 
 My Sony WH-1000XM3 headphones kept dying overnight. The cause was not the headphones, it was the Mac: it never sleeps (AI agents and long running jobs keep it awake), so the headphones stay connected forever. The XM3 has no wear sensor, and it only turns itself off after a while *without a connection*. As long as the Mac holds on to them, they sit there connected and silent until the battery is empty.
