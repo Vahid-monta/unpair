@@ -1,112 +1,134 @@
 # Unpair
 
-Unpair is a tiny macOS menu bar app that disconnects Bluetooth devices from your Mac when you are not using them, so the devices can power themselves off and keep their battery.
+Unpair is a small macOS menu bar app that disconnects chosen Bluetooth devices from a Mac that never sleeps, so the devices can power themselves off and keep their battery.
+
+It never turns Bluetooth off. It only drops the links you pick, so Find My, Apple Watch unlock and your other devices keep working.
+
+```sh
+brew install vahid-almasi/tap/unpair && unpair-install
+```
 
 ## Why this exists
 
 My Sony WH-1000XM3 headphones kept dying overnight. The cause was not the headphones, it was the Mac: it never sleeps (AI agents and long running jobs keep it awake), so the headphones stay connected forever. The XM3 has no wear sensor, and it only turns itself off after a while *without a connection*. As long as the Mac holds on to them, they sit there connected and silent until the battery is empty.
 
-The fix is simple: when the Mac has been idle and nothing has played audio for five minutes, drop the Bluetooth connection. The headphones notice they are alone and switch off on their own. Unpair also mutes the Mac before and right after disconnecting, so whatever plays next does not suddenly come out of the laptop speakers.
+Existing tools act when the Mac **sleeps** or the lid closes. On a desk Mac, a docked laptop, a Mac mini or Studio that stays awake, those triggers never fire. Unpair's rules are about what you are doing instead: when the Mac has been idle and the headphones themselves have played nothing for five minutes, drop the connection. The headphones notice they are alone and switch off on their own.
 
 ## Works for any Bluetooth device
 
-Headphones are the hero case, but every paired device gets its own rule:
+Headphones are the hero case, but every paired Classic Bluetooth device gets its own rule:
 
 | Device | Default rule |
 | --- | --- |
-| Headphones, speakers, other audio | Mac idle **and** no audio for 5 minutes: disconnect and mute |
+| Headphones, speakers, other audio | Mac idle **and** no audio on that device for 5 minutes: disconnect |
 | Keyboard, mouse, trackpad, game controller | Lid closed **or** screen locked: disconnect, reconnect on unlock |
 | Anything else | Mac idle for 15 minutes: disconnect |
 
-Triggers can be combined freely (all or any of them):
+Triggers can be combined freely (all of them or any of them):
 
 - Mac idle for 5, 10, 15 or 30 minutes
-- No audio playing for that long (audio devices only)
-- Lid closed
+- No audio on the device's own output for that long (audio devices only)
+- Lid closed (hidden on Macs without a lid)
 - Screen locked
 - Only within a time window, for example 22:00 to 07:00
 
 Input devices never get the idle trigger, because you would have no way to wake the Mac once your keyboard and mouse are gone.
 
-Actions: disconnect, mute the Mac output (audio devices), reconnect on unlock (lid and lock rules).
+Actions: disconnect, optionally mute the Mac output (off by default; the previous mute state comes back when the device reconnects), reconnect on unlock (lid and lock rules).
+
+If a device you turned on yourself reconnects, Unpair leaves it alone for 10 minutes before its rule can apply again, so a manual power-on always wins.
+
+Bluetooth Low Energy only devices are listed but greyed out: disconnecting them through IOBluetooth is unreliable, so Unpair does not try.
+
+### Compared with
+
+| | Trigger | Per device | Awake Mac |
+| --- | --- | --- | --- |
+| [Bluesnooze](https://github.com/odlp/bluesnooze) | Sleep | No, turns the whole radio off | No |
+| [Unhitch](https://github.com/toivokallio/unhitch) | Lid close, sleep | Yes | No (lid or sleep only) |
+| [ToothFairy](https://c-command.com/toothfairy) | Manual | Yes | Manual only |
+| **Unpair** | Idle, no audio, lock, lid, time window | Yes | Yes |
 
 ## Install
+
+Requires macOS 13 or newer, Apple silicon or Intel.
 
 ### Homebrew (recommended)
 
 ```sh
 brew install vahid-almasi/tap/unpair
-open $(brew --prefix)/opt/unpair/Unpair.app
+unpair-install          # copies Unpair.app to ~/Applications and opens it
 ```
 
-The formula builds Unpair from source on your Mac. A locally built app carries no quarantine flag, so it opens without Gatekeeper warnings even though it is not notarized. To see it in Spotlight and Launchpad:
+The formula builds Unpair from source on your Mac with the Command Line Tools. A locally built app carries no quarantine flag, so it opens without Gatekeeper prompts even though it is not notarized. Homebrew cannot write to `/Applications`, which is why `unpair-install` copies the app to `~/Applications`. Run it again after `brew upgrade unpair`.
 
-```sh
-ln -sf $(brew --prefix)/opt/unpair/Unpair.app /Applications/Unpair.app
-```
-
-### Manual download
-
-1. Download `Unpair-x.y.z.zip` from [Releases](https://github.com/vahid-almasi/unpair/releases) and unzip it.
-2. Move `Unpair.app` to `/Applications`.
-3. The app is ad-hoc signed, not notarized (no paid Apple developer account). Remove the quarantine flag once:
-   ```sh
-   xattr -dr com.apple.quarantine /Applications/Unpair.app
-   ```
-   or right click the app, choose Open, then confirm.
-
-### Build from source
+### From source
 
 Only the Xcode Command Line Tools are needed (Swift 6), no Xcode:
 
 ```sh
 git clone https://github.com/vahid-almasi/unpair.git
 cd unpair
-swift test                 # rule engine tests
-scripts/build-app.sh       # build/Unpair.app and build/Unpair-x.y.z.zip
-open build/Unpair.app
+make test       # rule engine tests
+make install    # builds build/Unpair.app, copies it to ~/Applications, opens it
 ```
 
-## Using it
+`make app` only builds `build/Unpair.app`, `make zip` also makes a release zip, `make uninstall` removes the app.
 
-Click the headphones icon in the menu bar. Every paired device is listed with its connection state. Open a device's submenu to manage it, disconnect it right now, or edit its rule. **Settings** has the rule editor, launch at login, pause for one hour, and a log of the last 50 things Unpair did.
+### Download
 
-`Unpair.app/Contents/MacOS/Unpair --status` (or `unpair --status` with Homebrew) prints what the app sees: idle time, audio, lid, lock and every paired device.
+1. Download `Unpair-x.y.z.zip` from [Releases](https://github.com/vahid-almasi/unpair/releases), unzip it and move `Unpair.app` to Applications.
+2. Open it once. macOS blocks it because it is ad-hoc signed, not notarized (there is no paid Apple developer account behind this project).
+3. Open **System Settings > Privacy & Security**, scroll down, click **Open Anyway** next to the Unpair message, and confirm. This is needed once per download.
+
+## First run
+
+1. Click the headphones icon in the menu bar, then **Grant Bluetooth Access** and allow it. Unpair needs it to list and disconnect devices.
+2. Switch on the devices you want Unpair to manage. Click a device to edit its rule.
+3. Optional: turn on **Launch at login** in Settings (offered when Unpair runs from an Applications folder).
+
+Because builds are ad-hoc signed, macOS may not recognise an updated build as the same app. After an update it can ask for Bluetooth access again and you may have to switch launch at login off and on.
+
+`unpair --status` (Homebrew) or `Unpair.app/Contents/MacOS/Unpair --status` prints what Unpair sees: idle time, audio, lid, lock and every paired device. Decisions are logged to the unified log:
+
+```sh
+log show --last 1h --predicate 'subsystem == "io.github.vahid-almasi.unpair"'
+```
 
 ## How it works
 
-Every 30 seconds (and immediately when the screen locks or unlocks) Unpair reads a few cheap system values:
+Every 30 seconds, and right away when the screen locks or unlocks or a device connects, Unpair reads a few cheap system values:
 
-- **Idle time**: `HIDIdleTime` from `IOHIDSystem` in the I/O Registry, the same number `ioreg` shows.
-- **Audio playing**: whether the default output device is running (`kAudioDevicePropertyDeviceIsRunningSomewhere`), or `coreaudiod` holds a power assertion with the `audio-out` resource (what `pmset -g assertions` shows). Silence is counted from the later of the last audio and the moment the device connected, so a device you just turned on gets a fresh grace period.
-- **Lid**: `AppleClamshellState` on `IOPMrootDomain`.
-- **Screen lock**: the login session's `CGSSessionScreenIsLocked` flag plus the `com.apple.screenIsLocked` notifications.
-- **Devices**: `IOBluetoothDevice.pairedDevices()`, classified by their Bluetooth Class of Device.
+- **Idle time**: `CGEventSource.secondsSinceLastEventType` for any input in the login session (no Input Monitoring permission), with `HIDIdleTime` from `IOHIDSystem` as a fallback.
+- **Audio on the device**: `kAudioDevicePropertyDeviceIsRunningSomewhere` on the headphones' own CoreAudio device, matched by the Bluetooth address in its UID. "No audio" only counts once the device has been silent for the whole window. Silence is counted from the later of the last audio and the moment the device connected, so a device you just turned on gets a fresh window.
+- **Lid**: `AppleClamshellState` on `IOPMrootDomain`. Macs without that property have no lid, and the lid trigger is hidden.
+- **Screen lock**: the `com.apple.screenIsLocked` and `com.apple.screenIsUnlocked` notifications, plus the login session state read at launch.
+- **Devices**: `IOBluetoothDevice.pairedDevices()`, classified by their Bluetooth Class of Device, and `IOBluetoothDevice.register(forConnectNotifications:)` for reconnects.
 
-The rule engine (`Sources/UnpairCore`) is plain Swift with no system calls; the app injects these values into it and carries out the actions it returns. Disconnecting uses `IOBluetoothDevice.closeConnection()`, the same call as `blueutil --disconnect`. After an action Unpair waits two minutes before retrying the same device, and a device that reconnects starts a fresh rule cycle.
+The rule engine (`Sources/UnpairCore`) is plain Swift with no system calls and is fully unit tested; the app injects these values and carries out the actions it returns. Disconnecting calls `IOBluetoothDevice.closeConnection()`, then polls `isConnected()` for about five seconds and retries once, because the call returns before the link is really gone.
 
 ## Privacy and permissions
 
-- **No network access.** Unpair never opens a connection, has no analytics, no update checks.
-- **Bluetooth**: macOS asks once for Bluetooth access, needed to list and disconnect devices.
-- **Nothing else**: no Accessibility, no Screen Recording, no microphone. Idle time and audio state come from system counters, not from watching your input or audio.
-- Settings (`config.json`) and the activity log (`activity.json`) live in `~/Library/Application Support/Unpair/`. Delete that folder to reset.
+- **No network access.** No analytics, no update checks, no connections of any kind.
+- **Bluetooth** is the only permission. It is requested from the Grant button, never silently at launch.
+- No Accessibility, Input Monitoring, Screen Recording or microphone access. Idle time and audio state come from system counters, not from watching your input or listening to audio.
+- Settings (`config.json`) and the activity log (`activity.json`, last 50 events) live in `~/Library/Application Support/Unpair/`. Delete that folder to reset.
 
-## Limitations
+## Uninstall
 
-- Disconnecting is a request; a device may reconnect by itself (some headphones retry). Unpair will disconnect it again once the rule holds for the full period.
-- Launch at login uses `SMAppService`, which works best when the app lives in `/Applications`.
-- Not notarized. Builds from source (Homebrew) avoid the Gatekeeper prompt.
+Quit Unpair from its menu, switch off launch at login first if you enabled it, then `make uninstall` or delete `~/Applications/Unpair.app` (and `brew uninstall unpair` if you used Homebrew). Remove `~/Library/Application Support/Unpair/` to delete settings.
 
 ## Development
 
 ```sh
 swift build
 swift test
-swift scripts/make-icon.swift   # regenerate Resources/AppIcon.icns
+make icon       # regenerate Resources/AppIcon.icns
 ```
 
-Layout: `Sources/UnpairCore` (models, rule engine, persistence, fully unit tested), `Sources/Unpair` (AppKit and SwiftUI app plus the IOKit, CoreAudio and IOBluetooth adapters), `Tests/UnpairCoreTests` (swift-testing), `packaging/homebrew/unpair.rb` (tap formula).
+Layout: `Sources/UnpairCore` (models, rule engine, persistence), `Sources/Unpair` (SwiftUI `MenuBarExtra` popover, an AppKit window for rule editing, and the IOKit, CoreGraphics, CoreAudio and IOBluetooth adapters), `Tests/UnpairCoreTests` (swift-testing), `packaging/homebrew/unpair.rb` (tap formula).
+
+The app target avoids SwiftUI's `@State`: in current SDKs it is a macro whose plugin only ships with Xcode, and Unpair has to build with the Command Line Tools alone.
 
 ## License
 

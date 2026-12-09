@@ -34,7 +34,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           notes=$(cat <<EOF
-          Unsigned (ad-hoc signed) build. After unzipping, run \`xattr -dr com.apple.quarantine Unpair.app\` or install with Homebrew: \`brew install vahid-almasi/tap/unpair\`.
+          Ad-hoc signed, not notarized. On first launch open System Settings > Privacy & Security and click Open Anyway. Or build from source with Homebrew, no prompt: \`brew install vahid-almasi/tap/unpair && unpair-install\`.
 
           Source tarball sha256 for the formula: \`${{ steps.tarball.outputs.sha256 }}\`
           EOF

@@ -24,20 +24,35 @@ class Unpair < Formula
       exec "#{opt_prefix}/Unpair.app/Contents/MacOS/Unpair" "$@"
     SH
     chmod 0755, bin/"unpair"
+    # Formulae cannot write to /Applications, so a helper copies the app to ~/Applications for the user.
+    # A copy (not a symlink) keeps Spotlight, Launchpad and launch at login working.
+    (bin/"unpair-install").write <<~SH
+      #!/bin/bash
+      set -euo pipefail
+      dest="${1:-$HOME/Applications}"
+      mkdir -p "$dest"
+      if pgrep -xq Unpair; then pkill -x Unpair || true; sleep 1; fi
+      rm -rf "$dest/Unpair.app"
+      ditto "#{opt_prefix}/Unpair.app" "$dest/Unpair.app"
+      echo "Installed $dest/Unpair.app"
+      open "$dest/Unpair.app"
+    SH
+    chmod 0755, bin/"unpair-install"
   end
 
   def caveats
     <<~EOS
-      Unpair.app was installed to:
+      Unpair.app was built into:
         #{opt_prefix}/Unpair.app
 
-      Start it with:
+      Homebrew cannot put apps into /Applications. Copy it to ~/Applications
+      (Spotlight, Launchpad and launch at login then work) and start it:
+        unpair-install
+
+      Or just run it in place:
         open #{opt_prefix}/Unpair.app
 
-      To find it in Launchpad and Spotlight, link it into /Applications:
-        ln -sf #{opt_prefix}/Unpair.app /Applications/Unpair.app
-
-      Then turn on "Launch at login" in Unpair's settings.
+      Run `unpair-install` again after `brew upgrade unpair`.
     EOS
   end
 
