@@ -1,0 +1,43 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Test
+        run: swift test
+      - name: Build app and zip
+        run: VERSION="${GITHUB_REF_NAME#v}" scripts/build-app.sh
+      - name: Source tarball checksum for the Homebrew formula
+        id: tarball
+        run: |
+          url="https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${GITHUB_REF_NAME}.tar.gz"
+          sha=$(curl -fsSL "$url" | shasum -a 256 | cut -d' ' -f1)
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Homebrew"
+            echo "url: \`$url\`"
+            echo "sha256: \`$sha\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes=$(cat <<EOF
+          Unsigned (ad-hoc signed) build. After unzipping, run \`xattr -dr com.apple.quarantine Unpair.app\` or install with Homebrew: \`brew install vahid-almasi/tap/unpair\`.
+
+          Source tarball sha256 for the formula: \`${{ steps.tarball.outputs.sha256 }}\`
+          EOF
+          )
+          gh release create "$GITHUB_REF_NAME" build/Unpair-*.zip \
+            --title "Unpair ${GITHUB_REF_NAME}" --notes "$notes" --generate-notes
