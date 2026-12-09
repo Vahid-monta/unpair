@@ -1,40 +1,65 @@
 import AppKit
 import Combine
+import CoreBluetooth
 import Foundation
+import IOBluetooth
 import ServiceManagement
 import UnpairCore
 
-/// App state and the check loop. Owns the rule engine and executes its actions.
+/// Only what the menu bar icon needs, so the status item is not re-rendered on every check.
+final class MenuBarIconState: ObservableObject {
+    @Published var paused = false
+}
+
+enum BluetoothAccess: Equatable {
+    case notDetermined
+    case requesting
+    case allowed
+    case denied
+}
+
+/// App state and the check loop. Owns the rule engine and carries out its actions.
 @MainActor
 final class AppModel: ObservableObject {
     @Published private(set) var devices: [DeviceSnapshot] = []
-    @Published private(set) var config: AppConfig
+    @Published private(set) var config: AppConfig {
+        didSet {
+            let paused = config.isPaused(at: Date())
+            if icon.paused != paused { icon.paused = paused }
+        }
+    }
+    let icon = MenuBarIconState()
     @Published private(set) var activity: ActivityLog
     @Published private(set) var lastSignals: SystemSignals?
     @Published private(set) var lastCheck: Date?
-    @Published private(set) var launchAtLogin: Bool = false
+    @Published private(set) var bluetoothAccess: BluetoothAccess = .notDetermined
+    @Published private(set) var loginItemStatus: SMAppService.Status = .notRegistered
     @Published var launchAtLoginError: String?
+    let hasLid: Bool
 
     let store: ConfigStore
     private let bluetooth = BluetoothService()
     private let signals = SignalProvider()
+    private let muter = OutputMuter()
     private var engine = RuleEngine()
     private var timer: Timer?
     private var observers: [NSObjectProtocol] = []
+    private var pendingTick = false
 
     init(store: ConfigStore = ConfigStore(directory: ConfigStore.defaultDirectory)) {
         self.store = store
         self.config = store.loadConfig()
         self.activity = store.loadActivity()
-        refreshLaunchAtLogin()
+        self.hasLid = signals.hasLid()
+        icon.paused = config.isPaused(at: Date())
+        refreshLoginItem()
     }
 
     // MARK: Lifecycle
 
     func start() {
-        refreshDevices()
-        log(.info, "Unpair started, watching \(managedCount) device(s)")
-        scheduleTimer()
+        // Lock state at launch; notifications keep it current afterwards.
+        signals.notifiedLocked = SignalProvider.sessionSaysLocked()
         let dnc = DistributedNotificationCenter.default()
         observers.append(dnc.addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -48,6 +73,46 @@ final class AppModel: ObservableObject {
                 self?.tick()
             }
         })
+        scheduleTimer()
+        switch CBManager.authorization {
+        case .allowedAlways: bluetoothAllowed()
+        case .notDetermined: bluetoothAccess = .notDetermined
+        default: bluetoothAccess = .denied
+        }
+        log.notice("Unpair started, bluetooth access \(String(describing: self.bluetoothAccess), privacy: .public)")
+        addEvent(.info, "Unpair started, watching \(managedCount) device(s)")
+    }
+
+    /// The first IOBluetooth call asks for permission and blocks until the user answers,
+    /// so it runs off the main thread and only after the user pressed the button.
+    func requestBluetoothAccess() {
+        guard bluetoothAccess != .requesting else { return }
+        bluetoothAccess = .requesting
+        DispatchQueue.global(qos: .userInitiated).async {
+            let paired = (IOBluetoothDevice.pairedDevices() ?? []).count
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    // Some systems answer without a prompt and keep reporting notDetermined; a non-empty
+                    // device list is proof enough that access works.
+                    if CBManager.authorization == .allowedAlways || paired > 0 {
+                        self.bluetoothAllowed()
+                    } else {
+                        self.bluetoothAccess = .denied
+                    }
+                }
+            }
+        }
+    }
+
+    func openBluetoothPrivacySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Bluetooth") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private func bluetoothAllowed() {
+        bluetoothAccess = .allowed
+        bluetooth.observeConnections { [weak self] _ in self?.scheduleSoonTick() }
         tick()
     }
 
@@ -61,6 +126,16 @@ final class AppModel: ObservableObject {
         timer = t
     }
 
+    /// Connect notifications arrive before the link is fully up; check a moment later, once.
+    private func scheduleSoonTick() {
+        guard !pendingTick else { return }
+        pendingTick = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            self?.pendingTick = false
+            self?.tick()
+        }
+    }
+
     var managedCount: Int { config.devices.values.filter(\.managed).count }
 
     var isPaused: Bool { config.isPaused(at: Date()) }
@@ -68,8 +143,8 @@ final class AppModel: ObservableObject {
     // MARK: Check loop
 
     func refreshDevices() {
+        guard bluetoothAccess == .allowed else { return }
         devices = bluetooth.pairedDevices()
-        // Keep stored names fresh.
         for d in devices {
             if var md = config.devices[d.address], md.name != d.name || md.kind != d.kind {
                 md.name = d.name
@@ -84,60 +159,66 @@ final class AppModel: ObservableObject {
         refreshDevices()
         if let until = config.pausedUntil, until <= Date() {
             config.pausedUntil = nil
-            log(.info, "Pause ended")
+            addEvent(.info, "Pause ended")
             save()
         }
-        let s = signals.current()
+        let s = signals.current(devices: devices)
         lastSignals = s
         lastCheck = s.now
+        guard bluetoothAccess == .allowed else { return }
         let actions = engine.tick(signals: s, devices: devices, config: config)
-        perform(actions)
+        for a in actions { log.notice("action: \(String(describing: a), privacy: .public)") }
+        Task { await perform(actions) }
     }
 
-    private func perform(_ actions: [EngineAction]) {
+    private func perform(_ actions: [EngineAction]) async {
         for action in actions {
             switch action {
             case let .disconnect(address, name, mute, reason):
-                if mute { OutputMuter.mute() }
-                let ok = bluetooth.disconnect(address)
-                if ok {
-                    log(.disconnect, "Disconnected \(name) (\(reason))")
-                } else {
-                    log(.error, "Could not disconnect \(name) (\(reason))")
-                }
+                if mute { muter.mute() }
+                let ok = await bluetooth.disconnect(address)
+                addEvent(ok ? .disconnect : .error,
+                         ok ? "Disconnected \(name) (\(reason))" : "Could not disconnect \(name) (\(reason))")
                 if mute {
-                    // Output falls back to the Mac speakers after the device goes away; mute again.
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { OutputMuter.mute() }
+                    // Output falls back to the Mac speakers once the device is gone; mute those too.
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    muter.mute()
                 }
             case let .mute(_, name, reason):
-                OutputMuter.mute()
-                log(.mute, "Muted output for \(name) (\(reason))")
+                muter.mute()
+                addEvent(.mute, "Muted output for \(name) (\(reason))")
+            case let .restoreMute(_, name):
+                if muter.hasSavedState {
+                    muter.restore()
+                    addEvent(.mute, "Restored mute state, \(name) is back")
+                }
             case let .reconnect(address, name, reason):
                 let ok = bluetooth.reconnect(address)
-                log(ok ? .reconnect : .error, ok ? "Reconnected \(name) (\(reason))" : "Could not reconnect \(name)")
+                addEvent(ok ? .reconnect : .error, ok ? "Reconnected \(name) (\(reason))" : "Could not reconnect \(name)")
             }
         }
-        if !actions.isEmpty {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.refreshDevices() }
-        }
+        if !actions.isEmpty { refreshDevices() }
     }
 
     // MARK: Manual actions
 
     func disconnectNow(_ device: DeviceSnapshot) {
-        let mute = device.kind == .audio && (config.device(device.address)?.rule.muteOutput ?? false)
-        perform([.disconnect(address: device.address, name: device.name, muteOutput: mute, reason: "manual")])
+        Task {
+            let ok = await bluetooth.disconnect(device.address)
+            addEvent(ok ? .disconnect : .error, ok ? "Disconnected \(device.name) (manual)" : "Could not disconnect \(device.name)")
+            refreshDevices()
+        }
     }
 
     func pause(for interval: TimeInterval) {
         config.pausedUntil = Date().addingTimeInterval(interval)
-        log(.info, "Paused until \(Self.timeFormatter.string(from: config.pausedUntil!))")
+        addEvent(.info, "Paused until \(Self.timeFormatter.string(from: config.pausedUntil!))")
         save()
     }
 
     func resume() {
         config.pausedUntil = nil
-        log(.info, "Resumed")
+        addEvent(.info, "Resumed")
         save()
     }
 
@@ -150,10 +231,11 @@ final class AppModel: ObservableObject {
     func isManaged(_ d: DeviceSnapshot) -> Bool { config.devices[d.address]?.managed ?? false }
 
     func setManaged(_ d: DeviceSnapshot, _ managed: Bool) {
+        guard !d.isLowEnergyOnly || !managed else { return }
         var md = managedDevice(for: d)
         md.managed = managed
         config.devices[d.address] = md
-        log(.info, managed ? "Managing \(d.name)" : "Stopped managing \(d.name)")
+        addEvent(.info, managed ? "Managing \(d.name)" : "Stopped managing \(d.name)")
         save()
     }
 
@@ -169,10 +251,11 @@ final class AppModel: ObservableObject {
     }
 
     private func save() {
-        do { try store.save(config) } catch { log(.error, "Could not save settings: \(error.localizedDescription)") }
+        do { try store.save(config) } catch { addEvent(.error, "Could not save settings: \(error.localizedDescription)") }
     }
 
-    func log(_ kind: ActivityEvent.Kind, _ message: String) {
+    func addEvent(_ kind: ActivityEvent.Kind, _ message: String) {
+        log.notice("\(message, privacy: .public)")
         activity.append(ActivityEvent(date: Date(), kind: kind, message: message))
         try? store.save(activity)
     }
@@ -184,8 +267,16 @@ final class AppModel: ObservableObject {
 
     // MARK: Launch at login
 
-    func refreshLaunchAtLogin() {
-        launchAtLogin = SMAppService.mainApp.status == .enabled
+    /// SMAppService login items are only offered from /Applications or ~/Applications, so the
+    /// registration does not point at a build folder or the Homebrew Cellar.
+    var isInApplicationsFolder: Bool {
+        let path = Bundle.main.bundleURL.resolvingSymlinksInPath().path
+        let userApps = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path
+        return path.hasPrefix("/Applications/") || path.hasPrefix(userApps + "/")
+    }
+
+    func refreshLoginItem() {
+        loginItemStatus = SMAppService.mainApp.status
     }
 
     func setLaunchAtLogin(_ on: Bool) {
@@ -195,7 +286,12 @@ final class AppModel: ObservableObject {
         } catch {
             launchAtLoginError = error.localizedDescription
         }
-        refreshLaunchAtLogin()
+        refreshLoginItem()
+        if loginItemStatus == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
+    }
+
+    func openLoginItemsSettings() {
+        SMAppService.openSystemSettingsLoginItems()
     }
 
     static let timeFormatter: DateFormatter = {

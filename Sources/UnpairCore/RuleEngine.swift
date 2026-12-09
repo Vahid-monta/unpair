@@ -5,21 +5,30 @@ public struct SystemSignals: Equatable, Sendable {
     public var now: Date
     /// Seconds since the last keyboard, mouse or trackpad event.
     public var userIdleSeconds: TimeInterval
-    /// True while any audio is being played (CoreAudio running or a coreaudiod "audio-out" assertion).
+    /// Fallback audio signal: true while the default output device is running.
+    /// Used for a device only when its own audio device could not be found.
     public var audioPlaying: Bool
+    /// Per device (normalized address): is the device's own CoreAudio output running in some process.
+    public var deviceAudioRunning: [String: Bool]
     public var lidClosed: Bool
     public var screenLocked: Bool
     /// Local minute of the day (0...1439), used for time windows.
     public var minuteOfDay: Int
 
-    public init(now: Date, userIdleSeconds: TimeInterval, audioPlaying: Bool, lidClosed: Bool,
-                screenLocked: Bool, minuteOfDay: Int) {
+    public init(now: Date, userIdleSeconds: TimeInterval, audioPlaying: Bool, deviceAudioRunning: [String: Bool] = [:],
+                lidClosed: Bool, screenLocked: Bool, minuteOfDay: Int) {
         self.now = now
         self.userIdleSeconds = userIdleSeconds
         self.audioPlaying = audioPlaying
+        self.deviceAudioRunning = deviceAudioRunning
         self.lidClosed = lidClosed
         self.screenLocked = screenLocked
         self.minuteOfDay = minuteOfDay
+    }
+
+    /// Audio state for one device: its own output if known, else the fallback.
+    public func audioRunning(for address: String) -> Bool {
+        deviceAudioRunning[normalizeAddress(address)] ?? audioPlaying
     }
 }
 
@@ -29,13 +38,16 @@ public struct DeviceSnapshot: Equatable, Sendable, Identifiable {
     public var name: String
     public var kind: DeviceKind
     public var isConnected: Bool
+    /// Bluetooth Low Energy only devices are shown but never acted on.
+    public var isLowEnergyOnly: Bool
     public var id: String { address }
 
-    public init(address: String, name: String, kind: DeviceKind, isConnected: Bool) {
+    public init(address: String, name: String, kind: DeviceKind, isConnected: Bool, isLowEnergyOnly: Bool = false) {
         self.address = normalizeAddress(address)
         self.name = name
         self.kind = kind
         self.isConnected = isConnected
+        self.isLowEnergyOnly = isLowEnergyOnly
     }
 }
 
@@ -45,6 +57,8 @@ public enum EngineAction: Equatable, Sendable {
     case disconnect(address: String, name: String, muteOutput: Bool, reason: String)
     /// Mute without disconnecting (rule has mute but not disconnect).
     case mute(address: String, name: String, reason: String)
+    /// The device came back after Unpair muted the Mac while dropping it: put the previous mute state back.
+    case restoreMute(address: String, name: String)
     case reconnect(address: String, name: String, reason: String)
 }
 
@@ -56,12 +70,18 @@ public struct RuleEvaluation: Equatable, Sendable {
 
 /// Stateful but deterministic rule engine. All inputs (time, signals, devices, config) are injected.
 public struct RuleEngine: Sendable {
-    /// Minimum time between two actions for the same device while it stays connected.
+    /// Minimum time between two disconnects of the same device while it stays connected.
     public var cooldown: TimeInterval = 120
+    /// After Unpair dropped a device, a new connection (usually the user powering it on) is left alone this long.
+    public var reconnectGrace: TimeInterval = 600
 
-    public private(set) var lastAudioAt: Date?
+    public private(set) var lastAudioAt: [String: Date] = [:]
     public private(set) var connectedSince: [String: Date] = [:]
     public private(set) var lastFiredAt: [String: Date] = [:]
+    /// When Unpair last disconnected each device.
+    public private(set) var droppedAt: [String: Date] = [:]
+    /// Devices Unpair muted the Mac for while dropping them; the mute is restored when they reconnect.
+    public private(set) var mutedFor: Set<String> = []
     /// Devices we disconnected because of lid/lock, eligible for reconnect on unlock.
     public private(set) var awaitingReconnect: Set<String> = []
     /// Devices whose rule currently holds; mute-only rules act once per episode.
@@ -70,27 +90,37 @@ public struct RuleEngine: Sendable {
 
     public init() {}
 
-    /// Seconds without audio for a device, counted from the later of last audio and its connection time.
+    /// Seconds without audio on a device, counted from the later of its last audio and its connection time.
+    /// Every sample in that span was silent, so the device stayed quiet for the whole window.
     public func silentSeconds(for address: String, now: Date) -> TimeInterval {
-        let since = connectedSince[normalizeAddress(address)] ?? now
-        let start = max(since, lastAudioAt ?? since)
+        let a = normalizeAddress(address)
+        let since = connectedSince[a] ?? now
+        let start = max(since, lastAudioAt[a] ?? since)
         return max(0, now.timeIntervalSince(start))
     }
 
-    /// Pure evaluation of a single rule.
+    /// True while a device that connected again after Unpair dropped it is inside its grace period.
+    public func inReconnectGrace(_ address: String, now: Date) -> Bool {
+        let a = normalizeAddress(address)
+        guard let dropped = droppedAt[a], let since = connectedSince[a], since > dropped else { return false }
+        return now.timeIntervalSince(since) < reconnectGrace
+    }
+
+    /// Pure evaluation of a single rule. `audioRunning` is the device's own audio state (defaults to the fallback).
     public static func evaluate(rule raw: DeviceRule, kind: DeviceKind, signals s: SystemSignals,
-                                silentSeconds: TimeInterval) -> RuleEvaluation {
+                                silentSeconds: TimeInterval, audioRunning: Bool? = nil) -> RuleEvaluation {
         let rule = raw.sanitized(for: kind)
         if let window = rule.timeWindow, !window.contains(minuteOfDay: s.minuteOfDay) {
             return RuleEvaluation(fires: false, reasons: [])
         }
+        let running = audioRunning ?? s.audioPlaying
         let limit = TimeInterval(rule.idleMinutes * 60)
         var results: [(Bool, String)] = []
         if rule.triggers.macIdle {
             results.append((s.userIdleSeconds >= limit, "idle \(Int(s.userIdleSeconds / 60)) min"))
         }
         if rule.triggers.noAudio {
-            results.append((!s.audioPlaying && silentSeconds >= limit, "silent \(Int(silentSeconds / 60)) min"))
+            results.append((!running && silentSeconds >= limit, "silent \(Int(silentSeconds / 60)) min"))
         }
         if rule.triggers.lidClosed {
             results.append((s.lidClosed, "lid closed"))
@@ -110,22 +140,28 @@ public struct RuleEngine: Sendable {
 
     /// Advances the engine by one check and returns the actions to perform.
     public mutating func tick(signals s: SystemSignals, devices: [DeviceSnapshot], config: AppConfig) -> [EngineAction] {
-        if s.audioPlaying { lastAudioAt = s.now }
+        var actions: [EngineAction] = []
 
-        // Track connection times; forget devices that went away.
+        // Track connection times and per-device audio; forget devices that went away.
         var connectedNow = Set<String>()
         for d in devices where d.isConnected {
             connectedNow.insert(d.address)
-            if connectedSince[d.address] == nil { connectedSince[d.address] = s.now }
+            if connectedSince[d.address] == nil {
+                connectedSince[d.address] = s.now
+                if mutedFor.remove(d.address) != nil {
+                    actions.append(.restoreMute(address: d.address, name: d.name))
+                }
+            }
             awaitingReconnect.remove(d.address)
+            if s.audioRunning(for: d.address) { lastAudioAt[d.address] = s.now }
         }
         for address in Array(connectedSince.keys) where !connectedNow.contains(address) {
             connectedSince[address] = nil
             lastFiredAt[address] = nil
+            lastAudioAt[address] = nil
             firingEpisode.remove(address)
         }
 
-        var actions: [EngineAction] = []
         let lockedOrClosed = s.screenLocked || s.lidClosed
         let justUnlocked = wasLockedOrClosed && !lockedOrClosed
         wasLockedOrClosed = lockedOrClosed
@@ -140,16 +176,19 @@ public struct RuleEngine: Sendable {
 
         if config.isPaused(at: s.now) { return actions }
 
-        for d in devices where d.isConnected {
+        for d in devices where d.isConnected && !d.isLowEnergyOnly {
             guard let md = config.device(d.address), md.managed else { continue }
             let rule = md.rule.sanitized(for: d.kind)
             guard rule.disconnect || rule.muteOutput else { continue }
             let eval = RuleEngine.evaluate(rule: rule, kind: d.kind, signals: s,
-                                           silentSeconds: silentSeconds(for: d.address, now: s.now))
+                                           silentSeconds: silentSeconds(for: d.address, now: s.now),
+                                           audioRunning: s.audioRunning(for: d.address))
             guard eval.fires else {
                 firingEpisode.remove(d.address)
                 continue
             }
+            // Manual power-on wins: leave a device we dropped alone for a while after it comes back.
+            if inReconnectGrace(d.address, now: s.now) { continue }
             let alreadyFiring = firingEpisode.contains(d.address)
             firingEpisode.insert(d.address)
             if !rule.disconnect && alreadyFiring { continue }
@@ -158,6 +197,8 @@ public struct RuleEngine: Sendable {
             let reason = eval.reasons.joined(separator: ", ")
             lastFiredAt[d.address] = s.now
             if rule.disconnect {
+                droppedAt[d.address] = s.now
+                if rule.muteOutput { mutedFor.insert(d.address) }
                 actions.append(.disconnect(address: d.address, name: d.name, muteOutput: rule.muteOutput, reason: reason))
                 if rule.reconnectOnUnlock && lockedOrClosed { awaitingReconnect.insert(d.address) }
             } else {

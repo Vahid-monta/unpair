@@ -49,6 +49,11 @@ struct ClassificationTests {
         #expect(DeviceKind.from(classOfDevice: 0) == .other)
     }
 
+    @Test func lowEnergyHeuristic() {
+        #expect(DeviceKind.isLikelyLowEnergyOnly(classOfDevice: 0))
+        #expect(!DeviceKind.isLikelyLowEnergyOnly(classOfDevice: 0x240404))
+    }
+
     @Test func addressNormalization() {
         #expect(normalizeAddress("38:18:4C:E9:EB:2C") == xm3)
         #expect(normalizeAddress(xm3) == xm3)
@@ -57,12 +62,13 @@ struct ClassificationTests {
 
 @Suite("Presets and sanitizing")
 struct PresetTests {
-    @Test func audioPresetIsIdleAndSilentWithMute() {
+    @Test func audioPresetIsIdleAndSilentMuteOptIn() {
         let r = DeviceRule.defaultRule(for: .audio)
         #expect(r.triggers == Triggers(macIdle: true, noAudio: true))
         #expect(r.match == .all)
         #expect(r.idleMinutes == 5)
-        #expect(r.disconnect && r.muteOutput)
+        #expect(r.disconnect)
+        #expect(!r.muteOutput)
     }
 
     @Test func inputPresetNeverUsesIdle() {
@@ -87,6 +93,16 @@ struct PresetTests {
         #expect(r.triggers.macIdle)
         #expect(!r.triggers.noAudio)
         #expect(!r.muteOutput)
+    }
+
+    @Test func summaries() {
+        #expect(DeviceRule.defaultRule(for: .audio).summary(for: .audio) == "Idle and silent 5 min: disconnect")
+        #expect(DeviceRule.defaultRule(for: .input).summary(for: .input) == "Lid closed or locked: disconnect")
+        var r = DeviceRule.defaultRule(for: .audio)
+        r.muteOutput = true
+        r.timeWindow = TimeWindow(startMinute: 22 * 60, endMinute: 7 * 60)
+        #expect(r.summary(for: .audio) == "Idle and silent 5 min (22:00 to 07:00): disconnect, mute")
+        #expect(DeviceRule(triggers: Triggers()).summary(for: .other) == "No triggers")
     }
 
     @Test func reconnectNeedsLockOrLidTrigger() {
@@ -186,10 +202,75 @@ struct EngineTests {
         #expect(engine.tick(signals: signals(at: 240, idle: 240), devices: [headphones()], config: cfg).isEmpty)
         // 5 minutes after the last audio and 5 minutes idle: disconnect + mute.
         let actions = engine.tick(signals: signals(at: 300, idle: 300), devices: [headphones()], config: cfg)
-        #expect(actions == [.disconnect(address: xm3, name: "Wahid WH-1000XM3", muteOutput: true,
+        #expect(actions == [.disconnect(address: xm3, name: "Wahid WH-1000XM3", muteOutput: false,
                                         reason: "idle 5 min, silent 5 min")])
         // Disconnected now: nothing else happens.
         #expect(engine.tick(signals: signals(at: 330, idle: 330), devices: [headphones(connected: false)], config: cfg).isEmpty)
+    }
+
+    @Test func lowEnergyDeviceIsNeverTouched() {
+        var engine = RuleEngine()
+        let cfg = config(managedHeadphones())
+        var ble = headphones()
+        ble.isLowEnergyOnly = true
+        _ = engine.tick(signals: signals(at: 0), devices: [ble], config: cfg)
+        #expect(engine.tick(signals: signals(at: 9999, idle: 9999), devices: [ble], config: cfg).isEmpty)
+    }
+
+    @Test func usesTheDevicesOwnAudioState() {
+        var engine = RuleEngine()
+        let cfg = config(managedHeadphones())
+        // Something keeps the speakers (fallback signal) busy, but the headphones themselves are silent.
+        func s(_ t: TimeInterval, own: Bool) -> SystemSignals {
+            SystemSignals(now: t0.addingTimeInterval(t), userIdleSeconds: t, audioPlaying: true,
+                          deviceAudioRunning: [xm3: own], lidClosed: false, screenLocked: false, minuteOfDay: 600)
+        }
+        _ = engine.tick(signals: s(0, own: false), devices: [headphones()], config: cfg)
+        #expect(engine.tick(signals: s(300, own: false), devices: [headphones()], config: cfg).count == 1)
+
+        // And the reverse: headphones playing keeps them connected even when idle.
+        var engine2 = RuleEngine()
+        _ = engine2.tick(signals: s(0, own: true), devices: [headphones()], config: cfg)
+        #expect(engine2.tick(signals: s(600, own: true), devices: [headphones()], config: cfg).isEmpty)
+    }
+
+    @Test func audioMustStaySilentForTheWholeWindow() {
+        var engine = RuleEngine()
+        let cfg = config(managedHeadphones())
+        _ = engine.tick(signals: signals(at: 0), devices: [headphones()], config: cfg)
+        // A single playing sample in the middle restarts the window.
+        _ = engine.tick(signals: signals(at: 150, idle: 150, audio: true), devices: [headphones()], config: cfg)
+        #expect(engine.tick(signals: signals(at: 330, idle: 330), devices: [headphones()], config: cfg).isEmpty)
+        #expect(engine.tick(signals: signals(at: 450, idle: 450), devices: [headphones()], config: cfg).count == 1)
+    }
+
+    @Test func manualReconnectGetsGracePeriod() {
+        var engine = RuleEngine()
+        let cfg = config(managedHeadphones())
+        _ = engine.tick(signals: signals(at: 0), devices: [headphones()], config: cfg)
+        #expect(engine.tick(signals: signals(at: 300, idle: 300), devices: [headphones()], config: cfg).count == 1)
+        _ = engine.tick(signals: signals(at: 330, idle: 330), devices: [headphones(connected: false)], config: cfg)
+        // Headphones reconnect (user powered them on, Mac still idle and silent).
+        #expect(engine.tick(signals: signals(at: 400, idle: 400), devices: [headphones()], config: cfg).isEmpty)
+        #expect(engine.inReconnectGrace(xm3, now: t0.addingTimeInterval(700)))
+        #expect(engine.tick(signals: signals(at: 990, idle: 990), devices: [headphones()], config: cfg).isEmpty)
+        // Grace over (10 min after reconnect): the rule applies again.
+        #expect(engine.tick(signals: signals(at: 1000, idle: 1000), devices: [headphones()], config: cfg).count == 1)
+    }
+
+    @Test func muteIsRestoredWhenDeviceReconnects() {
+        var engine = RuleEngine()
+        var rule = DeviceRule.defaultRule(for: .audio)
+        rule.muteOutput = true
+        let cfg = config(managedHeadphones(rule))
+        _ = engine.tick(signals: signals(at: 0), devices: [headphones()], config: cfg)
+        #expect(engine.tick(signals: signals(at: 300, idle: 300), devices: [headphones()], config: cfg)
+            == [.disconnect(address: xm3, name: "Wahid WH-1000XM3", muteOutput: true, reason: "idle 5 min, silent 5 min")])
+        _ = engine.tick(signals: signals(at: 330, idle: 330), devices: [headphones(connected: false)], config: cfg)
+        #expect(engine.tick(signals: signals(at: 900, idle: 0), devices: [headphones()], config: cfg)
+            == [.restoreMute(address: xm3, name: "Wahid WH-1000XM3")])
+        // Only once.
+        #expect(engine.tick(signals: signals(at: 930, idle: 0), devices: [headphones()], config: cfg).isEmpty)
     }
 
     @Test func unmanagedDeviceIsIgnored() {

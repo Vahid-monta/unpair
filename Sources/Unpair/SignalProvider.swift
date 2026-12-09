@@ -6,17 +6,26 @@ import IOKit
 import IOKit.pwr_mgt
 import UnpairCore
 
-/// Reads machine state cheaply. Every call is a handful of IORegistry/CoreAudio lookups, no polling threads.
+/// Reads machine state cheaply. Every call is a handful of CoreGraphics, IORegistry or CoreAudio lookups.
 final class SignalProvider {
-    /// Lock state from com.apple.screenIsLocked / screenIsUnlocked notifications, when we have seen one.
+    /// Lock state from com.apple.screenIsLocked / screenIsUnlocked notifications, once one has arrived.
+    /// Before that, the login session dictionary gives the state at launch.
     var notifiedLocked: Bool?
 
-    func current(now: Date = Date()) -> SystemSignals {
+    func current(devices: [DeviceSnapshot] = [], now: Date = Date()) -> SystemSignals {
         let comps = Calendar.current.dateComponents([.hour, .minute], from: now)
+        var perDevice: [String: Bool] = [:]
+        let outputs = AudioDevices.outputs()
+        for d in devices where d.isConnected && d.kind == .audio {
+            if let id = AudioDevices.match(address: d.address, name: d.name, in: outputs) {
+                perDevice[d.address] = AudioDevices.isRunningSomewhere(id)
+            }
+        }
         return SystemSignals(
             now: now,
             userIdleSeconds: userIdleSeconds(),
-            audioPlaying: audioPlaying(),
+            audioPlaying: fallbackAudioPlaying(),
+            deviceAudioRunning: perDevice,
             lidClosed: lidClosed(),
             screenLocked: screenLocked(),
             minuteOfDay: (comps.hour ?? 0) * 60 + (comps.minute ?? 0)
@@ -25,48 +34,32 @@ final class SignalProvider {
 
     // MARK: Idle
 
-    /// IOHIDSystem HIDIdleTime (nanoseconds since the last HID event), falls back to CGEventSource.
+    /// Seconds since the last keyboard, mouse or trackpad input in this login session.
+    /// CGEventSource needs no permission; HIDIdleTime is the fallback.
     func userIdleSeconds() -> TimeInterval {
-        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOHIDSystem"))
-        if service != 0 {
-            defer { IOObjectRelease(service) }
-            if let value = IORegistryEntryCreateCFProperty(service, "HIDIdleTime" as CFString, kCFAllocatorDefault, 0)?
-                .takeRetainedValue() as? NSNumber {
-                return value.doubleValue / 1_000_000_000
-            }
+        if let anyInput = CGEventType(rawValue: ~0) {
+            let s = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyInput)
+            if s.isFinite && s >= 0 { return s }
         }
-        let anyEvent = CGEventType(rawValue: ~0)!
-        return CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: anyEvent)
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOHIDSystem"))
+        guard service != 0 else { return 0 }
+        defer { IOObjectRelease(service) }
+        let value = IORegistryEntryCreateCFProperty(service, "HIDIdleTime" as CFString, kCFAllocatorDefault, 0)?
+            .takeRetainedValue() as? NSNumber
+        return (value?.doubleValue ?? 0) / 1_000_000_000
     }
 
     // MARK: Audio
 
-    func audioPlaying() -> Bool {
-        defaultOutputIsRunning() || coreAudioHoldsAssertion()
-    }
-
-    /// kAudioDevicePropertyDeviceIsRunningSomewhere on the default output device.
-    func defaultOutputIsRunning() -> Bool {
-        guard let device = defaultOutputDevice() else { return false }
-        var running: UInt32 = 0
-        var size = UInt32(MemoryLayout<UInt32>.size)
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain)
-        let status = AudioObjectGetPropertyData(device, &address, 0, nil, &size, &running)
-        return status == noErr && running != 0
-    }
-
-    /// coreaudiod takes a PreventUserIdleSystemSleep assertion with resource "audio-out" while audio plays
-    /// (what `pmset -g assertions` shows).
-    func coreAudioHoldsAssertion() -> Bool {
+    /// Used only for devices without a matching CoreAudio output: the default output is running, or
+    /// coreaudiod holds an "audio-out" power assertion (what `pmset -g assertions` shows).
+    func fallbackAudioPlaying() -> Bool {
+        if let id = AudioDevices.defaultOutput(), AudioDevices.isRunningSomewhere(id) { return true }
         var unmanaged: Unmanaged<CFDictionary>?
         guard IOPMCopyAssertionsByProcess(&unmanaged) == kIOReturnSuccess,
               let byPid = unmanaged?.takeRetainedValue() as? [AnyHashable: Any] else { return false }
         for (_, value) in byPid {
-            guard let assertions = value as? [[String: Any]] else { continue }
-            for a in assertions {
+            for a in (value as? [[String: Any]]) ?? [] {
                 let text = a.map { "\($0.key)=\($0.value)" }.joined(separator: " ").lowercased()
                 if text.contains("audio-out") { return true }
             }
@@ -74,59 +67,155 @@ final class SignalProvider {
         return false
     }
 
-    func defaultOutputDevice() -> AudioObjectID? {
-        var device = AudioObjectID(kAudioObjectUnknown)
-        var size = UInt32(MemoryLayout<AudioObjectID>.size)
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain)
-        let status = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device)
-        return status == noErr && device != kAudioObjectUnknown ? device : nil
-    }
-
     // MARK: Lid and lock
 
-    /// IOPMrootDomain AppleClamshellState.
-    func lidClosed() -> Bool {
+    private func clamshellState() -> Bool? {
         let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
-        guard service != 0 else { return false }
+        guard service != 0 else { return nil }
         defer { IOObjectRelease(service) }
-        let value = IORegistryEntryCreateCFProperty(service, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)?
-            .takeRetainedValue()
-        return (value as? Bool) ?? false
+        return IORegistryEntryCreateCFProperty(service, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)?
+            .takeRetainedValue() as? Bool
     }
 
+    /// Desktops (Mac mini, Studio, Pro, iMac) have no AppleClamshellState; the lid trigger is hidden there.
+    func hasLid() -> Bool { clamshellState() != nil }
+
+    func lidClosed() -> Bool { clamshellState() ?? false }
+
     func screenLocked() -> Bool {
-        if let dict = CGSessionCopyCurrentDictionary() as? [String: Any],
-           let locked = dict["CGSSessionScreenIsLocked"] as? Bool {
-            return locked
-        }
-        return notifiedLocked ?? false
+        if let notified = notifiedLocked { return notified }
+        return Self.sessionSaysLocked()
+    }
+
+    static func sessionSaysLocked() -> Bool {
+        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        return (dict["CGSSessionScreenIsLocked"] as? Bool) ?? false
     }
 }
 
-/// Mutes the current default output. CoreAudio first, AppleScript `set volume` as fallback.
-enum OutputMuter {
-    static func mute() {
-        if muteWithCoreAudio() { return }
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        task.arguments = ["-e", "set volume with output muted"]
-        try? task.run()
-        task.waitUntilExit()
+/// CoreAudio helpers: find a Bluetooth device's own output and read or set its state.
+enum AudioDevices {
+    struct Output {
+        let id: AudioObjectID
+        let uid: String
+        let name: String
     }
 
-    private static func muteWithCoreAudio() -> Bool {
-        guard let device = SignalProvider().defaultOutputDevice() else { return false }
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyMute,
-            mScope: kAudioDevicePropertyScopeOutput,
-            mElement: kAudioObjectPropertyElementMain)
-        guard AudioObjectHasProperty(device, &address) else { return false }
+    private static func address(_ selector: AudioObjectPropertySelector,
+                                _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+    }
+
+    static func defaultOutput() -> AudioObjectID? {
+        var device = AudioObjectID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        var addr = address(kAudioHardwarePropertyDefaultOutputDevice)
+        let status = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &device)
+        return status == noErr && device != kAudioObjectUnknown ? device : nil
+    }
+
+    static func outputs() -> [Output] {
+        var addr = address(kAudioHardwarePropertyDevices)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr else { return [] }
+        var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids) == noErr else { return [] }
+        return ids.compactMap { id in
+            var streams = address(kAudioDevicePropertyStreams, kAudioDevicePropertyScopeOutput)
+            var streamSize: UInt32 = 0
+            guard AudioObjectGetPropertyDataSize(id, &streams, 0, nil, &streamSize) == noErr, streamSize > 0 else { return nil }
+            return Output(id: id, uid: string(id, kAudioDevicePropertyDeviceUID) ?? "",
+                          name: string(id, kAudioObjectPropertyName) ?? "")
+        }
+    }
+
+    static func uid(of id: AudioObjectID) -> String? { string(id, kAudioDevicePropertyDeviceUID) }
+
+    private static func string(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector) -> String? {
+        var addr = address(selector)
+        var value: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &value) == noErr else { return nil }
+        return value?.takeRetainedValue() as String?
+    }
+
+    /// Bluetooth audio devices put the address in their UID ("38-18-4C-E9-EB-2C:output"); fall back to the name.
+    static func match(address: String, name: String, in outputs: [Output]) -> AudioObjectID? {
+        let dashed = normalizeAddress(address)
+        let colon = dashed.replacingOccurrences(of: "-", with: ":")
+        if let hit = outputs.first(where: { $0.uid.lowercased().contains(dashed) || $0.uid.lowercased().contains(colon) }) {
+            return hit.id
+        }
+        return outputs.first(where: { $0.name == name })?.id
+    }
+
+    /// kAudioDevicePropertyDeviceIsRunningSomewhere: some process has an IO stream open on the device.
+    static func isRunningSomewhere(_ id: AudioObjectID) -> Bool {
+        var running: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        var addr = address(kAudioDevicePropertyDeviceIsRunningSomewhere)
+        return AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &running) == noErr && running != 0
+    }
+
+    static func isMuted(_ id: AudioObjectID) -> Bool? {
+        var addr = address(kAudioDevicePropertyMute, kAudioDevicePropertyScopeOutput)
+        guard AudioObjectHasProperty(id, &addr) else { return nil }
+        var muted: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &muted) == noErr else { return nil }
+        return muted != 0
+    }
+
+    @discardableResult
+    static func setMuted(_ id: AudioObjectID, _ muted: Bool) -> Bool {
+        var addr = address(kAudioDevicePropertyMute, kAudioDevicePropertyScopeOutput)
+        guard AudioObjectHasProperty(id, &addr) else { return false }
         var settable: DarwinBoolean = false
-        guard AudioObjectIsPropertySettable(device, &address, &settable) == noErr, settable.boolValue else { return false }
-        var muted: UInt32 = 1
-        return AudioObjectSetPropertyData(device, &address, 0, nil, UInt32(MemoryLayout<UInt32>.size), &muted) == noErr
+        guard AudioObjectIsPropertySettable(id, &addr, &settable) == noErr, settable.boolValue else { return false }
+        var value: UInt32 = muted ? 1 : 0
+        return AudioObjectSetPropertyData(id, &addr, 0, nil, UInt32(MemoryLayout<UInt32>.size), &value) == noErr
+    }
+}
+
+/// Mutes the current default output and remembers each device's previous mute state so it can be restored.
+@MainActor
+final class OutputMuter {
+    /// Previous mute state per audio device UID, recorded the first time Unpair mutes that device.
+    private var previous: [String: Bool] = [:]
+    private var usedAppleScript: Bool?
+
+    var hasSavedState: Bool { !previous.isEmpty || usedAppleScript != nil }
+
+    func mute() {
+        if let id = AudioDevices.defaultOutput(), let uid = AudioDevices.uid(of: id), let wasMuted = AudioDevices.isMuted(id) {
+            if previous[uid] == nil { previous[uid] = wasMuted }
+            if AudioDevices.setMuted(id, true) { return }
+        }
+        // Devices without a mute control: fall back to the system volume.
+        if usedAppleScript == nil { usedAppleScript = Self.osascript("output muted of (get volume settings)") == "true" }
+        _ = Self.osascript("set volume with output muted")
+    }
+
+    /// Puts back the mute state each device had before Unpair touched it.
+    func restore() {
+        let outputs = AudioDevices.outputs()
+        for (uid, wasMuted) in previous {
+            if let out = outputs.first(where: { $0.uid == uid }) { AudioDevices.setMuted(out.id, wasMuted) }
+        }
+        previous.removeAll()
+        if let wasMuted = usedAppleScript, !wasMuted { _ = Self.osascript("set volume without output muted") }
+        usedAppleScript = nil
+    }
+
+    private static func osascript(_ script: String) -> String {
+        let task = Process()
+        let pipe = Pipe()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        task.arguments = ["-e", script]
+        task.standardOutput = pipe
+        guard (try? task.run()) != nil else { return "" }
+        task.waitUntilExit()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

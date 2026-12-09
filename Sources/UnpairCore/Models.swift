@@ -16,6 +16,12 @@ public enum DeviceKind: String, Codable, Sendable, CaseIterable {
         }
     }
 
+    /// Classic Bluetooth devices always report a Class of Device. A paired device with none is almost
+    /// certainly Bluetooth Low Energy only, where `closeConnection()` is unreliable, so Unpair leaves it alone.
+    public static func isLikelyLowEnergyOnly(classOfDevice cod: UInt32) -> Bool {
+        cod == 0
+    }
+
     public var displayName: String {
         switch self {
         case .audio: return "Audio"
@@ -131,8 +137,9 @@ public struct DeviceRule: Codable, Equatable, Sendable {
     public static func preset(_ preset: RulePreset) -> DeviceRule {
         switch preset {
         case .audio:
+            // Muting is opt-in: Unpair should never leave the Mac muted unexpectedly.
             return DeviceRule(triggers: Triggers(macIdle: true, noAudio: true), match: .all,
-                              idleMinutes: 5, disconnect: true, muteOutput: true)
+                              idleMinutes: 5, disconnect: true, muteOutput: false)
         case .input:
             return DeviceRule(triggers: Triggers(lidClosed: true, screenLocked: true), match: .any,
                               disconnect: true, reconnectOnUnlock: true)
@@ -162,6 +169,25 @@ public struct DeviceRule: Codable, Equatable, Sendable {
         }
         r.idleMinutes = max(1, r.idleMinutes)
         return r
+    }
+
+    /// Short human summary, e.g. "Idle and silent 5 min: disconnect, mute".
+    public func summary(for kind: DeviceKind) -> String {
+        let r = sanitized(for: kind)
+        var parts: [String] = []
+        if r.triggers.macIdle && r.triggers.noAudio { parts.append("Idle and silent \(r.idleMinutes) min") }
+        else if r.triggers.macIdle { parts.append("Idle \(r.idleMinutes) min") }
+        else if r.triggers.noAudio { parts.append("Silent \(r.idleMinutes) min") }
+        if r.triggers.lidClosed { parts.append("lid closed") }
+        if r.triggers.screenLocked { parts.append("locked") }
+        guard !parts.isEmpty else { return "No triggers" }
+        var when = parts.joined(separator: r.match == .all ? " and " : " or ")
+        when = when.prefix(1).uppercased() + when.dropFirst()
+        if let w = r.timeWindow { when += " (\(TimeWindow.label(w.startMinute)) to \(TimeWindow.label(w.endMinute)))" }
+        var then: [String] = []
+        if r.disconnect { then.append("disconnect") }
+        if r.muteOutput { then.append("mute") }
+        return then.isEmpty ? when : "\(when): \(then.joined(separator: ", "))"
     }
 
     // Tolerant decoding so older config files keep loading as fields are added.

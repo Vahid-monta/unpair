@@ -64,7 +64,7 @@ struct DeviceRow: View {
                 .foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 1) {
                 Text(device.name).lineLimit(1)
-                Text(managed ? "Managed" : "Not managed")
+                Text(device.isLowEnergyOnly ? "Bluetooth LE" : managed ? "Managed" : "Not managed")
                     .font(.caption)
                     .foregroundStyle(managed ? Color.accentColor : .secondary)
             }
@@ -75,6 +75,8 @@ struct DeviceRow: View {
                 .help(device.isConnected ? "Connected" : "Not connected")
         }
         .padding(.vertical, 2)
+        .opacity(device.isLowEnergyOnly ? 0.45 : 1)
+        .help(device.isLowEnergyOnly ? DeviceIcon.lowEnergyHelp : "")
     }
 }
 
@@ -116,9 +118,14 @@ struct DeviceRuleEditor: View {
                         Button("Disconnect Now") { model.disconnectNow(device) }
                     }
                 }
-                Toggle("Manage this device", isOn: Binding(
-                    get: { model.isManaged(device) },
-                    set: { model.setManaged(device, $0) }))
+                if device.isLowEnergyOnly {
+                    Label(DeviceIcon.lowEnergyHelp, systemImage: "info.circle")
+                        .font(.callout).foregroundStyle(.secondary)
+                } else {
+                    Toggle("Manage this device", isOn: Binding(
+                        get: { model.isManaged(device) },
+                        set: { model.setManaged(device, $0) }))
+                }
             }
 
             Group {
@@ -136,7 +143,9 @@ struct DeviceRuleEditor: View {
                         .pickerStyle(.segmented)
                         .disabled(!rule.triggers.macIdle && !rule.triggers.noAudio)
                     }
-                    Toggle("Lid is closed", isOn: binding(\.triggers.lidClosed))
+                    if model.hasLid {
+                        Toggle("Lid is closed", isOn: binding(\.triggers.lidClosed))
+                    }
                     Toggle("Screen is locked", isOn: binding(\.triggers.screenLocked))
                     Picker("Fire when", selection: binding(\.match)) {
                         Text("All of these hold").tag(TriggerMatch.all)
@@ -147,7 +156,9 @@ struct DeviceRuleEditor: View {
                     Text("When")
                 } footer: {
                     if device.kind == .input {
-                        Text("Input devices only use lid and lock triggers, so you can always wake the Mac with them.")
+                        Text(model.hasLid
+                             ? "Input devices only use lid and lock triggers, so you can always wake the Mac with them."
+                             : "Input devices only use the lock trigger, so you can always wake the Mac with them.")
                             .font(.caption).foregroundStyle(.secondary)
                     } else if rule.triggers.isEmpty {
                         Text("No triggers enabled, this rule never fires.").font(.caption).foregroundStyle(.orange)
@@ -158,7 +169,7 @@ struct DeviceRuleEditor: View {
                     Toggle("Disconnect the device", isOn: binding(\.disconnect))
                     if device.kind == .audio {
                         Toggle("Mute Mac output", isOn: binding(\.muteOutput))
-                            .help("Mutes before disconnecting and again two seconds later, so the speakers stay silent.")
+                            .help("Off by default. Mutes before disconnecting and again two seconds later, so the speakers stay silent. The previous mute state comes back when the device reconnects.")
                     }
                     if rule.triggers.lidClosed || rule.triggers.screenLocked {
                         Toggle("Reconnect when unlocked", isOn: binding(\.reconnectOnUnlock))
@@ -178,7 +189,7 @@ struct DeviceRuleEditor: View {
                     }
                 }
             }
-            .disabled(!model.isManaged(device))
+            .disabled(!model.isManaged(device) || device.isLowEnergyOnly)
         }
         .formStyle(.grouped)
         .navigationTitle(device.name)
@@ -229,10 +240,30 @@ struct GeneralPane: View {
 
     var body: some View {
         Form {
+            if model.bluetoothAccess != .allowed {
+                Section("Bluetooth") {
+                    BluetoothOnboarding(model: model)
+                }
+            }
             Section("Startup") {
-                Toggle("Launch at login", isOn: Binding(
-                    get: { model.launchAtLogin },
-                    set: { model.setLaunchAtLogin($0) }))
+                if model.isInApplicationsFolder {
+                    Toggle("Launch at login", isOn: Binding(
+                        get: { model.loginItemStatus == .enabled || model.loginItemStatus == .requiresApproval },
+                        set: { model.setLaunchAtLogin($0) }))
+                    if model.loginItemStatus == .requiresApproval {
+                        HStack {
+                            Text("Waiting for approval in Login Items").font(.callout).foregroundStyle(.orange)
+                            Spacer()
+                            Button("Open Login Items") { model.openLoginItemsSettings() }
+                        }
+                    }
+                } else {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Launch at login")
+                        Text("Move Unpair to Applications first (`make install`, or `unpair-install` with Homebrew). Login items should not point at a build folder.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
                 if let error = model.launchAtLoginError {
                     Text(error).font(.caption).foregroundStyle(.red)
                 }
@@ -255,8 +286,13 @@ struct GeneralPane: View {
             Section("Status") {
                 if let s = model.lastSignals {
                     LabeledContent("Mac idle", value: "\(Int(s.userIdleSeconds / 60)) min")
-                    LabeledContent("Audio playing", value: s.audioPlaying ? "Yes" : "No")
-                    LabeledContent("Lid", value: s.lidClosed ? "Closed" : "Open")
+                    LabeledContent("Default output running", value: s.audioPlaying ? "Yes" : "No")
+                    ForEach(model.devices.filter { s.deviceAudioRunning[$0.address] != nil }) { d in
+                        LabeledContent("\(d.name) audio", value: s.deviceAudioRunning[d.address] == true ? "Running" : "Idle")
+                    }
+                    if model.hasLid {
+                        LabeledContent("Lid", value: s.lidClosed ? "Closed" : "Open")
+                    }
                     LabeledContent("Screen", value: s.screenLocked ? "Locked" : "Unlocked")
                 }
                 if let last = model.lastCheck {
@@ -272,7 +308,7 @@ struct GeneralPane: View {
                 }
             }
             Section("Privacy") {
-                Text("Unpair never uses the network. Settings and the activity log stay in ~/Library/Application Support/Unpair.")
+                Text("Unpair never uses the network and never turns Bluetooth off, so Find My and Apple Watch unlock keep working. Settings and the activity log stay in ~/Library/Application Support/Unpair.")
                     .font(.callout).foregroundStyle(.secondary)
             }
         }
