@@ -6,6 +6,8 @@
 # Env:   VERSION   marketing version (default: latest git tag without "v", else 0.1.0)
 #        CONFIG    release (default) or debug
 #        OUT_DIR   output directory (default: build)
+#        ARCHS     space separated architectures (default: "arm64 x86_64", a universal app);
+#                  set it empty to build only for this Mac
 #        SWIFT_BUILD_FLAGS  extra flags for swift build (Homebrew passes --disable-sandbox)
 set -euo pipefail
 
@@ -22,12 +24,21 @@ if [[ -z "${VERSION:-}" ]]; then
   VERSION="${VERSION:-0.1.0}"
 fi
 BUILD_NUMBER="$(git rev-list --count HEAD 2>/dev/null || echo 1)"
+ARCHS="${ARCHS-arm64 x86_64}"
+ARCH_FLAGS=()
+for arch in $ARCHS; do ARCH_FLAGS+=(--arch "$arch"); done
 
-echo "==> swift build -c $CONFIG (version $VERSION, build $BUILD_NUMBER)"
+echo "==> swift build -c $CONFIG (version $VERSION, build $BUILD_NUMBER, archs: ${ARCHS:-native})"
 # shellcheck disable=SC2086
-swift build -c "$CONFIG" --product Unpair ${SWIFT_BUILD_FLAGS:-}
+swift build -c "$CONFIG" --product Unpair ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"} ${SWIFT_BUILD_FLAGS:-}
 # shellcheck disable=SC2086
-BIN_DIR="$(swift build -c "$CONFIG" ${SWIFT_BUILD_FLAGS:-} --show-bin-path)"
+BIN_DIR="$(swift build -c "$CONFIG" ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"} ${SWIFT_BUILD_FLAGS:-} --show-bin-path)"
+for arch in $ARCHS; do
+  if ! lipo "$BIN_DIR/Unpair" -verify_arch "$arch"; then
+    echo "error: $BIN_DIR/Unpair has no $arch slice ($(lipo -archs "$BIN_DIR/Unpair"))" >&2
+    exit 1
+  fi
+done
 
 APP="$OUT_DIR/Unpair.app"
 echo "==> assembling $APP"
@@ -52,4 +63,4 @@ if [[ "$MAKE_ZIP" == 1 ]]; then
   ditto -c -k --keepParent "$APP" "$ZIP"
   echo "==> $ZIP"
 fi
-echo "==> done: $APP"
+echo "==> done: $APP ($(lipo -archs "$APP/Contents/MacOS/Unpair"))"

@@ -9,6 +9,8 @@ import UnpairCore
 /// Only what the menu bar icon needs, so the status item is not re-rendered on every check.
 final class MenuBarIconState: ObservableObject {
     @Published var paused = false
+    /// Bluetooth access is missing: nothing works until the user acts.
+    @Published var needsSetup = true
 }
 
 enum BluetoothAccess: Equatable {
@@ -32,7 +34,11 @@ final class AppModel: ObservableObject {
     @Published private(set) var activity: ActivityLog
     @Published private(set) var lastSignals: SystemSignals?
     @Published private(set) var lastCheck: Date?
-    @Published private(set) var bluetoothAccess: BluetoothAccess = .notDetermined
+    @Published private(set) var bluetoothAccess: BluetoothAccess = .notDetermined {
+        didSet { icon.needsSetup = bluetoothAccess != .allowed }
+    }
+    /// Popover: the collapsed group of devices that are neither managed nor connected is open.
+    @Published var showOtherDevices = false
     @Published private(set) var loginItemStatus: SMAppService.Status = .notRegistered
     @Published var launchAtLoginError: String?
     /// Unpair muted the Mac and has not put it back yet; the popover offers to unmute.
@@ -47,11 +53,19 @@ final class AppModel: ObservableObject {
     private var timer: Timer?
     private var observers: [NSObjectProtocol] = []
     private var pendingTick = false
+    /// False while another user has the console (fast user switching): this session must not act on
+    /// devices the other user may be using, and its idle time says nothing about them.
+    private var sessionActive = true
+
+    /// Set when config.json could not be fully read at launch; reported once `start()` runs.
+    private let configProblem: ConfigLoadProblem?
 
     init(store: ConfigStore = ConfigStore(directory: ConfigStore.defaultDirectory)) {
         self.store = store
         self.muter = OutputMuter(stateURL: store.directory.appendingPathComponent("mute-state.json"))
-        self.config = store.loadConfig()
+        let loaded = store.loadConfigReportingProblems()
+        self.config = loaded.config
+        self.configProblem = loaded.problem
         self.activity = store.loadActivity()
         self.hasLid = signals.hasLid()
         icon.paused = config.isPaused(at: Date())
@@ -79,6 +93,7 @@ final class AppModel: ObservableObject {
                 self?.tick()
             }
         })
+        observeWorkspace()
         scheduleTimer()
         switch CBManager.authorization {
         case .allowedAlways: bluetoothAllowed()
@@ -87,6 +102,44 @@ final class AppModel: ObservableObject {
         }
         log.notice("Unpair started, bluetooth access \(String(describing: self.bluetoothAccess), privacy: .public)")
         addEvent(.info, "Unpair started, watching \(managedCount) device(s)")
+        if let problem = configProblem {
+            addEvent(problem.isLossy ? .error : .info, problem.message)
+            // Rewrite the file in the current format so the same problem is not backed up on every launch,
+            // but only once the original is safe in a backup.
+            if problem.backup != nil { save() }
+        }
+    }
+
+    private func observeWorkspace() {
+        let wnc = NSWorkspace.shared.notificationCenter
+        func on(_ name: Notification.Name, _ body: @escaping @MainActor (AppModel) -> Void) {
+            observers.append(wnc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { if let self { body(self) } }
+            })
+        }
+        on(NSWorkspace.willSleepNotification) { model in
+            log.notice("will sleep")
+            model.tick() // last chance for rules that hold right now
+        }
+        on(NSWorkspace.didWakeNotification) { model in
+            log.notice("did wake")
+            model.engine.resumeAfterGap(at: Date())
+            model.tick()
+        }
+        on(NSWorkspace.sessionDidResignActiveNotification) { model in
+            log.notice("session inactive, rules suspended")
+            model.sessionActive = false
+            model.addEvent(.info, "Another user is active, rules suspended")
+        }
+        on(NSWorkspace.sessionDidBecomeActiveNotification) { model in
+            log.notice("session active")
+            model.sessionActive = true
+            model.engine.resumeAfterGap(at: Date())
+            model.addEvent(.info, "Back in this session, rules active")
+            model.tick()
+        }
+        on(NSWorkspace.screensDidSleepNotification) { model in model.tick() }
+        on(NSWorkspace.screensDidWakeNotification) { model in model.tick() }
     }
 
     /// The first IOBluetooth call asks for permission and blocks until the user answers,
@@ -144,6 +197,9 @@ final class AppModel: ObservableObject {
 
     var managedCount: Int { config.devices.values.filter(\.managed).count }
 
+    /// Managed devices that are still paired; the popover counts these, not stale config entries.
+    var pairedManagedCount: Int { devices.filter { isManaged($0) }.count }
+
     var isPaused: Bool { config.isPaused(at: Date()) }
 
     // MARK: Check loop
@@ -171,7 +227,7 @@ final class AppModel: ObservableObject {
         let s = signals.current(devices: devices)
         lastSignals = s
         lastCheck = s.now
-        guard bluetoothAccess == .allowed else { return }
+        guard bluetoothAccess == .allowed, sessionActive else { return }
         let actions = engine.tick(signals: s, devices: devices, config: config)
         for a in actions { log.notice("action: \(String(describing: a), privacy: .public)") }
         Task { await perform(actions) }
@@ -197,6 +253,8 @@ final class AppModel: ObservableObject {
                 if muter.restore(for: address) {
                     addEvent(.mute, "Restored mute state for \(name)")
                 }
+            case let .gaveUp(_, name, drops):
+                addEvent(.info, "\(name) keeps reconnecting (\(drops) drops), leaving it alone until you are back")
             case let .reconnect(address, name, reason):
                 let ok = bluetooth.reconnect(address)
                 addEvent(ok ? .reconnect : .error, ok ? "Reconnected \(name) (\(reason))" : "Could not reconnect \(name)")
@@ -265,6 +323,11 @@ final class AppModel: ObservableObject {
     }
 
     private func save() {
+        // The original config could not be backed up: keep it rather than overwrite it with defaults.
+        if let problem = configProblem, problem.backup == nil {
+            addEvent(.error, "Settings not saved: the unreadable settings file is kept as is")
+            return
+        }
         do { try store.save(config) } catch { addEvent(.error, "Could not save settings: \(error.localizedDescription)") }
     }
 
