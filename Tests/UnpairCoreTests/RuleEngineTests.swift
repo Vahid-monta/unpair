@@ -422,6 +422,105 @@ struct PersistenceTests {
         #expect(cfg.device(xm3)?.rule.disconnect == true)
     }
 
+    func writeConfig(_ json: String, to store: ConfigStore) throws {
+        try FileManager.default.createDirectory(at: store.directory, withIntermediateDirectories: true)
+        try json.data(using: .utf8)!.write(to: store.configURL)
+    }
+
+    func backups(in store: ConfigStore) -> [String] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: store.directory.path)) ?? [])
+            .filter { $0.hasPrefix("config.backup-") }
+    }
+
+    @Test func missingTriggerKeysDefaultToOff() throws {
+        let store = tempStore()
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        try writeConfig("""
+        {"devices":{"38-18-4c-e9-eb-2c":{"address":"38-18-4c-e9-eb-2c","name":"XM3","kind":"audio","managed":true,
+         "rule":{"triggers":{"macIdle":true}}}}}
+        """, to: store)
+        let loaded = store.loadConfigReportingProblems()
+        #expect(loaded.config.device(xm3)?.rule.triggers == Triggers(macIdle: true))
+        // Defaults were filled in: reported as a non-lossy format update, original kept.
+        guard case let .adjusted(backup?)? = loaded.problem else { Issue.record("expected adjusted"); return }
+        #expect(loaded.problem?.isLossy == false)
+        #expect(FileManager.default.fileExists(atPath: backup.path))
+    }
+
+    @Test func unknownValuesFallBackPerField() throws {
+        let store = tempStore()
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        try writeConfig("""
+        {"devices":{"38-18-4c-e9-eb-2c":{"address":"38-18-4c-e9-eb-2c","name":"XM3","kind":"wearable","managed":true,
+         "rule":{"match":"sequence","triggers":{"macIdle":true}}}}}
+        """, to: store)
+        let loaded = store.loadConfigReportingProblems()
+        let device = loaded.config.device(xm3)
+        guard case .adjusted(_?)? = loaded.problem else { Issue.record("per-field fallback must be reported"); return }
+        #expect(device?.kind == .other)
+        #expect(device?.rule.match == .all)
+        #expect(device?.managed == true)
+    }
+
+    @Test func oneBadDeviceDoesNotDropTheOthers() throws {
+        let store = tempStore()
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        try writeConfig("""
+        {"devices":{
+          "38-18-4c-e9-eb-2c":{"address":"38-18-4c-e9-eb-2c","name":"XM3","kind":"audio","managed":true,"rule":{}},
+          "broken":{"name":"no address"}}}
+        """, to: store)
+        let loaded = store.loadConfigReportingProblems()
+        #expect(loaded.config.devices.count == 1)
+        #expect(loaded.config.device(xm3)?.managed == true)
+        guard case let .skippedDevices(count, backup?)? = loaded.problem else { Issue.record("expected skippedDevices"); return }
+        #expect(count == 1)
+        #expect(FileManager.default.fileExists(atPath: backup.path))
+    }
+
+    @Test func unreadableFileIsBackedUpBeforeDefaults() throws {
+        let store = tempStore()
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        try writeConfig("{ not json", to: store)
+        let loaded = store.loadConfigReportingProblems()
+        #expect(loaded.config == AppConfig())
+        guard case let .unreadable(backup?)? = loaded.problem else { Issue.record("expected unreadable"); return }
+        #expect(try String(contentsOf: backup, encoding: .utf8) == "{ not json")
+        #expect(backups(in: store).count == 1)
+    }
+
+    @Test func newerVersionIsReportedAndBackedUp() throws {
+        let store = tempStore()
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        try writeConfig("""
+        {"version":99,"devices":{"38-18-4c-e9-eb-2c":{"address":"38-18-4c-e9-eb-2c","name":"XM3","kind":"audio","managed":true}}}
+        """, to: store)
+        let loaded = store.loadConfigReportingProblems()
+        #expect(loaded.config.device(xm3)?.managed == true)
+        guard case .newerVersion(99, _)? = loaded.problem else { Issue.record("expected newerVersion"); return }
+    }
+
+    @Test func failedBackupIsStillReported() throws {
+        let store = tempStore()
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: store.directory.path)
+            try? FileManager.default.removeItem(at: store.directory)
+        }
+        try writeConfig("{ not json", to: store)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: store.directory.path)
+        let loaded = store.loadConfigReportingProblems()
+        #expect(loaded.problem == .unreadable(backup: nil))
+        #expect(loaded.problem?.message.contains("will not be overwritten") == true)
+    }
+
+    @Test func healthyFileMakesNoBackup() throws {
+        let store = tempStore()
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        try store.save(config(managedHeadphones()))
+        #expect(store.loadConfigReportingProblems().problem == nil)
+        #expect(backups(in: store).isEmpty)
+    }
+
     @Test func activityLogIsBounded() throws {
         var log = ActivityLog()
         for i in 0..<60 { log.append(ActivityEvent(date: t0.addingTimeInterval(Double(i)), kind: .info, message: "e\(i)")) }

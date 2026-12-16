@@ -46,9 +46,14 @@ final class AppModel: ObservableObject {
     private var observers: [NSObjectProtocol] = []
     private var pendingTick = false
 
+    /// Set when config.json could not be fully read at launch; reported once `start()` runs.
+    private let configProblem: ConfigLoadProblem?
+
     init(store: ConfigStore = ConfigStore(directory: ConfigStore.defaultDirectory)) {
         self.store = store
-        self.config = store.loadConfig()
+        let loaded = store.loadConfigReportingProblems()
+        self.config = loaded.config
+        self.configProblem = loaded.problem
         self.activity = store.loadActivity()
         self.hasLid = signals.hasLid()
         icon.paused = config.isPaused(at: Date())
@@ -81,6 +86,12 @@ final class AppModel: ObservableObject {
         }
         log.notice("Unpair started, bluetooth access \(String(describing: self.bluetoothAccess), privacy: .public)")
         addEvent(.info, "Unpair started, watching \(managedCount) device(s)")
+        if let problem = configProblem {
+            addEvent(problem.isLossy ? .error : .info, problem.message)
+            // Rewrite the file in the current format so the same problem is not backed up on every launch,
+            // but only once the original is safe in a backup.
+            if problem.backup != nil { save() }
+        }
     }
 
     /// The first IOBluetooth call asks for permission and blocks until the user answers,
@@ -251,6 +262,11 @@ final class AppModel: ObservableObject {
     }
 
     private func save() {
+        // The original config could not be backed up: keep it rather than overwrite it with defaults.
+        if let problem = configProblem, problem.backup == nil {
+            addEvent(.error, "Settings not saved: the unreadable settings file is kept as is")
+            return
+        }
         do { try store.save(config) } catch { addEvent(.error, "Could not save settings: \(error.localizedDescription)") }
     }
 
