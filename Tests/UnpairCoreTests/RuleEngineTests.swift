@@ -105,6 +105,26 @@ struct PresetTests {
         #expect(DeviceRule(triggers: Triggers()).summary(for: .other) == "No triggers")
     }
 
+    @Test func summaryFollowsTheMatchMode() {
+        let both = Triggers(macIdle: true, noAudio: true)
+        #expect(DeviceRule(triggers: both, match: .any).summary(for: .audio) == "Idle 5 min or silent 5 min: disconnect")
+        #expect(DeviceRule(triggers: Triggers(macIdle: true, noAudio: true, screenLocked: true), match: .any)
+            .summary(for: .audio) == "Idle 5 min or silent 5 min or locked: disconnect")
+        #expect(DeviceRule(triggers: Triggers(macIdle: true, noAudio: true, screenLocked: true), match: .all)
+            .summary(for: .audio) == "Idle and silent 5 min and locked: disconnect")
+        #expect(DeviceRule(triggers: Triggers(noAudio: true, screenLocked: true), match: .all)
+            .summary(for: .audio) == "Silent 5 min and locked: disconnect")
+        #expect(DeviceRule(triggers: Triggers(macIdle: true), idleMinutes: 15).summary(for: .other) == "Idle 15 min: disconnect")
+    }
+
+    /// Every summary for "any" must describe a rule that fires on each listed trigger alone.
+    @Test func anySummaryNeverClaimsAConjunction() {
+        for idle in [false, true] { for silent in [false, true] { for lid in [false, true] { for lock in [false, true] {
+            let r = DeviceRule(triggers: Triggers(macIdle: idle, noAudio: silent, lidClosed: lid, screenLocked: lock), match: .any)
+            #expect(!r.summary(for: .audio).contains(" and "))
+        }}}}
+    }
+
     @Test func reconnectNeedsLockOrLidTrigger() {
         let r = DeviceRule(triggers: Triggers(macIdle: true), reconnectOnUnlock: true).sanitized(for: .audio)
         #expect(!r.reconnectOnUnlock)

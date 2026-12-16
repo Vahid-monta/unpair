@@ -175,9 +175,12 @@ public struct DeviceRule: Codable, Equatable, Sendable {
     public func summary(for kind: DeviceKind) -> String {
         let r = sanitized(for: kind)
         var parts: [String] = []
-        if r.triggers.macIdle && r.triggers.noAudio { parts.append("Idle and silent \(r.idleMinutes) min") }
-        else if r.triggers.macIdle { parts.append("Idle \(r.idleMinutes) min") }
-        else if r.triggers.noAudio { parts.append("Silent \(r.idleMinutes) min") }
+        // "Idle and silent" is only true when every trigger must hold; with "any" each one fires on its own.
+        if r.triggers.macIdle && r.triggers.noAudio && r.match == .all { parts.append("Idle and silent \(r.idleMinutes) min") }
+        else {
+            if r.triggers.macIdle { parts.append("idle \(r.idleMinutes) min") }
+            if r.triggers.noAudio { parts.append("silent \(r.idleMinutes) min") }
+        }
         if r.triggers.lidClosed { parts.append("lid closed") }
         if r.triggers.screenLocked { parts.append("locked") }
         guard !parts.isEmpty else { return "No triggers" }
