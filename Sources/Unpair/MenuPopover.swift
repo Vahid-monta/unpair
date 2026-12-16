@@ -19,6 +19,10 @@ struct MenuPopover: View {
             } else {
                 BluetoothOnboarding(model: model).padding(14)
             }
+            if !model.recentDrops.isEmpty {
+                Divider().opacity(0.5)
+                RecentDrops(model: model)
+            }
             Divider().opacity(0.5)
             footer
         }
@@ -137,6 +141,30 @@ struct PopoverDeviceRow: View {
         if device.isLowEnergyOnly { return "Bluetooth LE, not supported" }
         guard managed else { return device.isConnected ? "Connected, not managed" : "Not managed" }
         return model.managedDevice(for: device).rule.summary(for: device.kind)
+    }
+}
+
+/// "Disconnected 4 min ago · Reconnect" for devices a rule just dropped: the undo for a surprise.
+struct RecentDrops: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(model.recentDrops.sorted { $0.value.at > $1.value.at }, id: \.key) { address, drop in
+                HStack(spacing: 8) {
+                    Image(systemName: "bolt.horizontal.circle").foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text("Disconnected \(drop.name)").font(.callout).lineLimit(1)
+                        Text(drop.at, style: .relative).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Reconnect") { model.reconnectNow(address) }.controlSize(.small)
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
     }
 }
 
