@@ -2,6 +2,7 @@ import AppKit
 import ServiceManagement
 import SwiftUI
 import UnpairCore
+import UserNotifications
 
 /// Entry point. Command line flags print or change something and exit; otherwise the menu bar app starts.
 /// `--status` prints what Unpair sees, `--version` the version, and `--unregister-login-item` removes
@@ -58,12 +59,14 @@ struct MenuBarLabel: View {
 /// Owns the model and the AppKit rule-editing window (deliberately not a SwiftUI `Settings` scene,
 /// which a MenuBarExtra-only app cannot open reliably).
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate {
     let model = AppModel()
     private var settingsWindow: NSWindow?
     private let selection = SettingsSelection()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        UNUserNotificationCenter.current().delegate = self
+        Notifier.registerCategory()
         model.start()
         let args = CommandLine.arguments
         if args.contains("--settings") { showSettings(device: nil) }
@@ -74,6 +77,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             waitForAccess(deadline: Date().addingTimeInterval(30)) {
                 DebugSnapshot.run(into: dir, delegate: self)
             }
+        }
+    }
+
+    /// Show the banner even while Unpair's own window is in front.
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                            withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner])
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                            withCompletionHandler completionHandler: @escaping () -> Void) {
+        let action = response.actionIdentifier
+        let address = response.notification.request.content.userInfo["address"] as? String
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                switch action {
+                case Notifier.reconnectAction: if let address { self.model.reconnectNow(address) }
+                case Notifier.pauseAction: self.model.pause(for: 3600)
+                default: self.showSettings(device: address)
+                }
+            }
+            completionHandler()
         }
     }
 

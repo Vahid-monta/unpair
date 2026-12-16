@@ -9,12 +9,18 @@ public struct ActivityEvent: Codable, Equatable, Sendable, Identifiable {
     public var date: Date
     public var kind: Kind
     public var message: String
+    /// The device the event is about, for filtering. Optional: older logs have none.
+    public var address: String?
+    /// What Unpair saw when it decided (idle, audio, lid, lock), to answer "why" later.
+    public var details: String?
 
-    public init(id: UUID = UUID(), date: Date, kind: Kind, message: String) {
+    public init(id: UUID = UUID(), date: Date, kind: Kind, message: String, address: String? = nil, details: String? = nil) {
         self.id = id
         self.date = date
         self.kind = kind
         self.message = message
+        self.address = address.map(normalizeAddress)
+        self.details = details
     }
 }
 

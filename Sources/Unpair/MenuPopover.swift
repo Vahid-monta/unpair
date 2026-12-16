@@ -19,6 +19,10 @@ struct MenuPopover: View {
             } else {
                 BluetoothOnboarding(model: model).padding(14)
             }
+            if !model.recentDrops.isEmpty {
+                Divider().opacity(0.5)
+                RecentDrops(model: model)
+            }
             if model.mutedByUnpair {
                 Divider().opacity(0.5)
                 HStack(spacing: 8) {
@@ -234,6 +238,30 @@ struct PauseMenuItems: View {
         Button("For 1 Hour") { model.pause(for: 3600) }
         Button("Until Tomorrow Morning") { model.pause(until: AppConfig.next(hour: 8, after: Date())) }
         Button("Until I Resume") { model.pause(until: AppConfig.indefinitely) }
+    }
+}
+
+/// "Disconnected 4 min ago · Reconnect" for devices a rule just dropped: the undo for a surprise.
+struct RecentDrops: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(model.recentDrops.sorted { $0.value.at > $1.value.at }, id: \.key) { address, drop in
+                HStack(spacing: 8) {
+                    Image(systemName: "bolt.horizontal.circle").foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text("Disconnected \(drop.name)").font(.callout).lineLimit(1)
+                        Text(drop.at, style: .relative).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Reconnect") { model.reconnectNow(address) }.controlSize(.small)
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
     }
 }
 

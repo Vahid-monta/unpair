@@ -731,6 +731,30 @@ struct PersistenceTests {
         #expect(cfg.device(xm3)?.rule.disconnect == true)
     }
 
+    @Test func activityEventsKeepDeviceAndDetailsAndOldLogsLoad() throws {
+        let e = ActivityEvent(date: t0, kind: .disconnect, message: "Disconnected XM3", address: "38:18:4C:E9:EB:2C",
+                              details: "idle 6 min · audio silent · lid open · unlocked")
+        #expect(e.address == xm3)
+        let data = try JSONEncoder().encode(ActivityLog(events: [e]))
+        #expect(try JSONDecoder().decode(ActivityLog.self, from: data).events == [e])
+        let old = #"{"limit":50,"events":[{"id":"728DFE5A-3B0D-46D1-A1C9-EC5F637DCEB8","date":0,"kind":"info","message":"Unpair started"}]}"#
+        let loaded = try JSONDecoder().decode(ActivityLog.self, from: Data(old.utf8))
+        #expect(loaded.events.first?.address == nil)
+    }
+
+    @Test func signalsSummaryForTheLog() {
+        var s = signals(at: 0, idle: 400, locked: true)
+        s.deviceAudioRunning = [xm3: false]
+        #expect(s.summary(for: xm3) == "idle 6 min · audio silent · lid open · locked")
+        #expect(s.summary(for: keyboard) == "idle 6 min · default output silent · lid open · locked")
+    }
+
+    @Test func notifySettingDefaultsOffAndRoundTrips() throws {
+        #expect(!AppConfig().notifyOnDisconnect)
+        let cfg = AppConfig(notifyOnDisconnect: true)
+        #expect(try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(cfg)).notifyOnDisconnect)
+    }
+
     func writeConfig(_ json: String, to store: ConfigStore) throws {
         try FileManager.default.createDirectory(at: store.directory, withIntermediateDirectories: true)
         try json.data(using: .utf8)!.write(to: store.configURL)

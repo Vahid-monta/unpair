@@ -5,6 +5,7 @@ import Foundation
 import IOBluetooth
 import ServiceManagement
 import UnpairCore
+import UserNotifications
 
 /// Only what the menu bar icon needs, so the status item is not re-rendered on every check.
 final class MenuBarIconState: ObservableObject {
@@ -45,6 +46,8 @@ final class AppModel: ObservableObject {
     @Published var showOtherDevices = false
     @Published private(set) var loginItemStatus: SMAppService.Status = .notRegistered
     @Published var launchAtLoginError: String?
+    /// Devices a rule disconnected in the last hour and that are still off, for "Reconnect" in the popover.
+    @Published private(set) var recentDrops: [String: (name: String, at: Date)] = [:]
     /// Unpair muted the Mac and has not put it back yet; the popover offers to unmute.
     @Published private(set) var mutedByUnpair = false
     let hasLid: Bool
@@ -229,6 +232,10 @@ final class AppModel: ObservableObject {
     func refreshDevices() {
         guard bluetoothAccess == .allowed else { return }
         devices = bluetooth.pairedDevices()
+        // A dropped device that is back, or an old drop, no longer needs a Reconnect button.
+        let connected = Set(devices.filter(\.isConnected).map(\.address))
+        let stale = recentDrops.filter { connected.contains($0.key) || $0.value.at.timeIntervalSinceNow < -3600 }
+        for key in stale.keys { recentDrops.removeValue(forKey: key) }
         for d in devices {
             if var md = config.devices[d.address], md.name != d.name || md.kind != d.kind {
                 md.name = d.name
@@ -276,9 +283,15 @@ final class AppModel: ObservableObject {
             switch action {
             case let .disconnect(address, name, mute, reason):
                 if mute { muter.mute(for: address) }
+                let details = lastSignals?.summary(for: address)
                 let ok = await bluetooth.disconnect(address)
                 addEvent(ok ? .disconnect : .error,
-                         ok ? "Disconnected \(name) (\(reason))" : "Could not disconnect \(name) (\(reason))")
+                         ok ? "Disconnected \(name) (\(reason))" : "Could not disconnect \(name) (\(reason))",
+                         address: address, details: details)
+                if ok {
+                    recentDrops[address] = (name, Date())
+                    if config.notifyOnDisconnect { Notifier.post(name: name, address: address, reason: reason) }
+                }
                 if mute {
                     // Output falls back to the Mac speakers once the device is gone; mute those too.
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
@@ -320,6 +333,41 @@ final class AppModel: ObservableObject {
             addEvent(ok ? .disconnect : .error, ok ? "Disconnected \(device.name) (manual)" : "Could not disconnect \(device.name)")
             refreshDevices()
         }
+    }
+
+    /// Undo a drop: page the device again now (it must still be on and in range).
+    func reconnectNow(_ address: String) {
+        let key = normalizeAddress(address)
+        let name = recentDrops[key]?.name ?? devices.first { $0.address == key }?.name ?? address
+        Task {
+            let ok = await bluetooth.reconnect(key)
+            addEvent(ok ? .reconnect : .error, ok ? "Reconnected \(name) (manual)" : "Could not reconnect \(name), is it switched on?",
+                     address: key)
+            if ok { recentDrops.removeValue(forKey: key) }
+            refreshDevices()
+        }
+    }
+
+    func setNotifyOnDisconnect(_ on: Bool) {
+        config.notifyOnDisconnect = on
+        save()
+        if on { Notifier.requestAuthorization() }
+    }
+
+    /// Plain text for bug reports: version, what Unpair sees now, and the activity log with details.
+    func diagnostics() -> String {
+        let info = Bundle.main.infoDictionary
+        var lines = ["Unpair \(info?["CFBundleShortVersionString"] as? String ?? "dev") (\(info?["CFBundleVersion"] as? String ?? "0")), macOS \(ProcessInfo.processInfo.operatingSystemVersionString)"]
+        if let s = lastSignals { lines.append("Now: " + s.summary(for: "")) }
+        for d in devices {
+            let rule = isManaged(d) ? managedDevice(for: d).rule.summary(for: d.kind) : "not managed"
+            lines.append("Device: \(d.name) [\(d.kind.rawValue)\(d.isLowEnergyOnly ? ", BLE" : "")] \(d.isConnected ? "connected" : "off") – \(rule)")
+        }
+        let f = ISO8601DateFormatter()
+        for e in activity.events {
+            lines.append("\(f.string(from: e.date)) \(e.kind.rawValue): \(e.message)" + (e.details.map { " [\($0)]" } ?? ""))
+        }
+        return lines.joined(separator: "\n")
     }
 
     func pause(for interval: TimeInterval) {
@@ -442,9 +490,9 @@ final class AppModel: ObservableObject {
         do { try store.save(config) } catch { addEvent(.error, "Could not save settings: \(error.localizedDescription)") }
     }
 
-    func addEvent(_ kind: ActivityEvent.Kind, _ message: String) {
+    func addEvent(_ kind: ActivityEvent.Kind, _ message: String, address: String? = nil, details: String? = nil) {
         log.notice("\(message, privacy: .public)")
-        activity.append(ActivityEvent(date: Date(), kind: kind, message: message))
+        activity.append(ActivityEvent(date: Date(), kind: kind, message: message, address: address, details: details))
         try? store.save(activity)
     }
 

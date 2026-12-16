@@ -33,6 +33,14 @@ public struct SystemSignals: Equatable, Sendable {
         self.otherPointerAvailable = otherPointerAvailable
     }
 
+    /// One line for the activity log: what the rule engine saw.
+    public func summary(for address: String) -> String {
+        let audio = deviceAudioRunning[normalizeAddress(address)].map { $0 ? "audio playing" : "audio silent" }
+            ?? (audioPlaying ? "default output playing" : "default output silent")
+        return "idle \(Int(userIdleSeconds / 60)) min · \(audio) · lid \(lidClosed ? "closed" : "open") · "
+            + (screenLocked ? "locked" : "unlocked")
+    }
+
     /// Audio state for one device: its own output if known, else the fallback.
     public func audioRunning(for address: String) -> Bool {
         deviceAudioRunning[normalizeAddress(address)] ?? audioPlaying

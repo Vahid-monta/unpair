@@ -9,6 +9,8 @@ enum SettingsPane: Hashable {
 
 final class SettingsSelection: ObservableObject {
     @Published var pane: SettingsPane? = .general
+    /// Activity pane: show only this device's events (nil: all).
+    @Published var activityDevice: String?
 }
 
 struct SettingsView: View {
@@ -49,7 +51,7 @@ struct SettingsView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             case .activity:
-                ActivityPane(model: model)
+                ActivityPane(model: model, selection: selection)
             case .general, .none:
                 GeneralPane(model: model)
             }
@@ -347,6 +349,13 @@ struct GeneralPane: View {
                     Text(error).font(.caption).foregroundStyle(.red)
                 }
             }
+            Section("Notifications") {
+                Toggle("Notify me when Unpair disconnects a device", isOn: Binding(
+                    get: { model.config.notifyOnDisconnect },
+                    set: { model.setNotifyOnDisconnect($0) }))
+                Text("With Reconnect and Pause buttons, so a surprise drop is one click to undo.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Section("Pause") {
                 if let until = model.config.pausedUntil, until > Date() {
                     HStack {
@@ -421,6 +430,19 @@ struct GeneralPane: View {
 
 struct ActivityPane: View {
     @ObservedObject var model: AppModel
+    @ObservedObject var selection: SettingsSelection
+
+    private var events: [ActivityEvent] {
+        guard let device = selection.activityDevice else { return model.activity.events }
+        return model.activity.events.filter { $0.address == device }
+    }
+
+    /// Devices that appear in the log, for the filter menu.
+    private var loggedDevices: [(address: String, name: String)] {
+        let addresses = Set(model.activity.events.compactMap(\.address))
+        return addresses.map { a in (a, model.devices.first { $0.address == a }?.name ?? model.config.devices[a]?.name ?? a) }
+            .sorted { $0.name < $1.name }
+    }
 
     private static let formatter: DateFormatter = {
         let f = DateFormatter()
@@ -431,15 +453,20 @@ struct ActivityPane: View {
 
     var body: some View {
         Group {
-            if model.activity.events.isEmpty {
+            if events.isEmpty {
                 Text("No activity yet").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                List(model.activity.events) { event in
+                List(events) { event in
                     HStack(spacing: 10) {
                         Image(systemName: icon(event.kind))
                             .foregroundStyle(color(event.kind))
                             .frame(width: 18)
-                        Text(event.message)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(event.message)
+                            if let details = event.details {
+                                Text(details).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
                         Spacer()
                         Text(Self.formatter.string(from: event.date))
                             .font(.caption).monospacedDigit().foregroundStyle(.secondary)
@@ -450,6 +477,16 @@ struct ActivityPane: View {
         }
         .navigationTitle("Activity")
         .toolbar {
+            Picker("Device", selection: $selection.activityDevice) {
+                Text("All Devices").tag(String?.none)
+                ForEach(loggedDevices, id: \.address) { Text($0.name).tag(String?.some($0.address)) }
+            }
+            .fixedSize()
+            Button("Copy Diagnostics") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(model.diagnostics(), forType: .string)
+            }
+            .help("Copies the version, current signals, devices and this log, for a bug report.")
             Button("Clear") { model.clearActivity() }.disabled(model.activity.events.isEmpty)
         }
     }

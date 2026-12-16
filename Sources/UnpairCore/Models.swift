@@ -306,12 +306,16 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var devices: [String: ManagedDevice]
     public var pausedUntil: Date?
     public var checkIntervalSeconds: Double
+    /// Post a notification (with Reconnect) whenever a rule disconnects a device.
+    public var notifyOnDisconnect: Bool
 
-    public init(devices: [String: ManagedDevice] = [:], pausedUntil: Date? = nil, checkIntervalSeconds: Double = 30) {
+    public init(devices: [String: ManagedDevice] = [:], pausedUntil: Date? = nil, checkIntervalSeconds: Double = 30,
+                notifyOnDisconnect: Bool = false) {
         self.version = AppConfig.currentVersion
         self.devices = devices
         self.pausedUntil = pausedUntil
         self.checkIntervalSeconds = checkIntervalSeconds
+        self.notifyOnDisconnect = notifyOnDisconnect
     }
 
     public func isPaused(at now: Date) -> Bool {
@@ -339,7 +343,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         devices[normalizeAddress(address)]
     }
 
-    enum CodingKeys: String, CodingKey { case version, devices, pausedUntil, checkIntervalSeconds }
+    enum CodingKeys: String, CodingKey { case version, devices, pausedUntil, checkIntervalSeconds, notifyOnDisconnect }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -351,6 +355,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.devices = devices
         pausedUntil = try? c.decodeIfPresent(Date.self, forKey: .pausedUntil)
         checkIntervalSeconds = (try? c.decodeIfPresent(Double.self, forKey: .checkIntervalSeconds)) ?? 30
+        notifyOnDisconnect = (try? c.decodeIfPresent(Bool.self, forKey: .notifyOnDisconnect)) ?? false
     }
 }
 
