@@ -333,9 +333,66 @@ struct EngineTests {
         #expect(engine.tick(signals: signals(at: 300, idle: 300), devices: [headphones()], config: cfg)
             == [.mute(address: xm3, name: "Wahid WH-1000XM3", reason: "idle 5 min")])
         #expect(engine.tick(signals: signals(at: 900, idle: 900), devices: [headphones()], config: cfg).isEmpty)
-        // User comes back, then leaves again: new episode.
-        #expect(engine.tick(signals: signals(at: 960, idle: 0), devices: [headphones()], config: cfg).isEmpty)
+        // User comes back: the mute is undone. Then leaves again: new episode.
+        #expect(engine.tick(signals: signals(at: 960, idle: 0), devices: [headphones()], config: cfg)
+            == [.restoreMute(address: xm3, name: "Wahid WH-1000XM3")])
         #expect(engine.tick(signals: signals(at: 1260, idle: 300), devices: [headphones()], config: cfg).count == 1)
+    }
+
+    @Test func muteIsRestoredWhenUserIsBackEvenIfDeviceIsNot() {
+        var engine = RuleEngine()
+        var rule = DeviceRule.defaultRule(for: .audio)
+        rule.muteOutput = true
+        let cfg = config(managedHeadphones(rule))
+        _ = engine.tick(signals: signals(at: 0), devices: [headphones()], config: cfg)
+        #expect(engine.tick(signals: signals(at: 300, idle: 300), devices: [headphones()], config: cfg).count == 1)
+        // Still away: stays muted.
+        #expect(engine.tick(signals: signals(at: 600, idle: 600), devices: [headphones(connected: false)], config: cfg).isEmpty)
+        // Back at the Mac but the screen is still locked: not yet.
+        #expect(engine.tick(signals: signals(at: 630, idle: 5, locked: true), devices: [headphones(connected: false)], config: cfg).isEmpty)
+        // Unlocked and active, headphones still off: restored, once.
+        #expect(engine.tick(signals: signals(at: 660, idle: 5), devices: [headphones(connected: false)], config: cfg)
+            == [.restoreMute(address: xm3, name: "Wahid WH-1000XM3")])
+        #expect(engine.tick(signals: signals(at: 690, idle: 5), devices: [headphones()], config: cfg).isEmpty)
+    }
+
+    @Test func muteMadeWhileUserIsActiveWaitsForNewInput() {
+        // Silent-only rule: fires while the user is working (idle 10 s).
+        var engine = RuleEngine()
+        let rule = DeviceRule(triggers: Triggers(noAudio: true), muteOutput: true)
+        let cfg = config(managedHeadphones(rule))
+        _ = engine.tick(signals: signals(at: 0, idle: 0), devices: [headphones()], config: cfg)
+        #expect(engine.tick(signals: signals(at: 300, idle: 10), devices: [headphones()], config: cfg).count == 1)
+        // No input since the mute: stays muted.
+        #expect(engine.tick(signals: signals(at: 330, idle: 40), devices: [headphones(connected: false)], config: cfg).isEmpty)
+        // New input after the mute: restored.
+        #expect(engine.tick(signals: signals(at: 360, idle: 5), devices: [headphones(connected: false)], config: cfg)
+            == [.restoreMute(address: xm3, name: "Wahid WH-1000XM3")])
+    }
+
+    @Test func muteOnLidCloseWaitsForInputAfterIt() {
+        var engine = RuleEngine()
+        let rule = DeviceRule(triggers: Triggers(lidClosed: true), muteOutput: true)
+        let cfg = config(managedHeadphones(rule))
+        _ = engine.tick(signals: signals(at: 0, idle: 2), devices: [headphones()], config: cfg)
+        #expect(engine.tick(signals: signals(at: 30, idle: 3, lid: true), devices: [headphones()], config: cfg).count == 1)
+        #expect(engine.tick(signals: signals(at: 60, idle: 33, lid: true), devices: [headphones(connected: false)], config: cfg).isEmpty)
+    }
+
+    @Test func adoptedMuteFromAnEarlierRunIsRestored() {
+        var engine = RuleEngine()
+        engine.adoptMuted([xm3.uppercased()], at: t0)
+        // Unknown device name falls back to the address.
+        #expect(engine.tick(signals: signals(at: 0, idle: 3600), devices: [], config: AppConfig()).isEmpty)
+        #expect(engine.tick(signals: signals(at: 30, idle: 0), devices: [], config: AppConfig())
+            == [.restoreMute(address: xm3, name: xm3)])
+    }
+
+    @Test func forgetMutedDropsPendingRestores() {
+        var engine = RuleEngine()
+        engine.adoptMuted([xm3], at: t0)
+        engine.forgetMuted()
+        #expect(engine.tick(signals: signals(at: 0), devices: [headphones()], config: AppConfig()).isEmpty)
     }
 
     @Test func keyboardDisconnectsOnLockAndReconnectsOnUnlock() {

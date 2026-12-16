@@ -39,7 +39,7 @@ Triggers can be combined freely (all of them or any of them):
 
 Input devices never get the idle trigger, because you would have no way to wake the Mac once your keyboard and mouse are gone.
 
-Actions: disconnect, optionally mute the Mac output (off by default; the previous mute state comes back when the device reconnects), reconnect on unlock (lid and lock rules).
+Actions: disconnect, optionally mute the Mac output (off by default; the previous mute state comes back as soon as you are back at the Mac or the device reconnects, also after a restart of Unpair, and the menu offers an Unmute button meanwhile), reconnect on unlock (lid and lock rules).
 
 If a device you turned on yourself reconnects, Unpair leaves it alone for 10 minutes before its rule can apply again, so a manual power-on always wins.
 

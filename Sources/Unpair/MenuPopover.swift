@@ -19,6 +19,17 @@ struct MenuPopover: View {
             } else {
                 BluetoothOnboarding(model: model).padding(14)
             }
+            if model.mutedByUnpair {
+                Divider().opacity(0.5)
+                HStack(spacing: 8) {
+                    Image(systemName: "speaker.slash").foregroundStyle(.secondary)
+                    Text("Unpair muted the Mac").font(.system(size: 12))
+                    Spacer()
+                    Button("Unmute") { model.unmute() }.controlSize(.small)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+            }
             Divider().opacity(0.5)
             footer
         }

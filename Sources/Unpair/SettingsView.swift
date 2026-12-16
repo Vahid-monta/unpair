@@ -169,7 +169,7 @@ struct DeviceRuleEditor: View {
                     Toggle("Disconnect the device", isOn: binding(\.disconnect))
                     if device.kind == .audio {
                         Toggle("Mute Mac output", isOn: binding(\.muteOutput))
-                            .help("Off by default. Mutes before disconnecting and again two seconds later, so the speakers stay silent. The previous mute state comes back when the device reconnects.")
+                            .help("Off by default. Mutes before disconnecting and again two seconds later, so the speakers stay silent. The previous mute state comes back when you are back at the Mac or the device reconnects.")
                     }
                     if rule.triggers.lidClosed || rule.triggers.screenLocked {
                         Toggle("Reconnect when unlocked", isOn: binding(\.reconnectOnUnlock))
