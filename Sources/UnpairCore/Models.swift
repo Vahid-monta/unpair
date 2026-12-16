@@ -79,6 +79,17 @@ public struct Triggers: Codable, Equatable, Sendable {
     }
 
     public var isEmpty: Bool { !(macIdle || noAudio || lidClosed || screenLocked) }
+
+    // Tolerant decoding: a trigger added in a later version must not make older files unreadable.
+    enum CodingKeys: String, CodingKey { case macIdle, noAudio, lidClosed, screenLocked }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        macIdle = try c.decodeIfPresent(Bool.self, forKey: .macIdle) ?? false
+        noAudio = try c.decodeIfPresent(Bool.self, forKey: .noAudio) ?? false
+        lidClosed = try c.decodeIfPresent(Bool.self, forKey: .lidClosed) ?? false
+        screenLocked = try c.decodeIfPresent(Bool.self, forKey: .screenLocked) ?? false
+    }
 }
 
 public enum RulePreset: String, Codable, Sendable, CaseIterable {
@@ -198,9 +209,10 @@ public struct DeviceRule: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         triggers = try c.decodeIfPresent(Triggers.self, forKey: .triggers) ?? Triggers()
-        match = try c.decodeIfPresent(TriggerMatch.self, forKey: .match) ?? .all
+        // An unknown value (written by a newer version) falls back to the default instead of failing.
+        match = (try? c.decodeIfPresent(TriggerMatch.self, forKey: .match)) ?? .all
         idleMinutes = try c.decodeIfPresent(Int.self, forKey: .idleMinutes) ?? 5
-        timeWindow = try c.decodeIfPresent(TimeWindow.self, forKey: .timeWindow)
+        timeWindow = try? c.decodeIfPresent(TimeWindow.self, forKey: .timeWindow)
         disconnect = try c.decodeIfPresent(Bool.self, forKey: .disconnect) ?? true
         muteOutput = try c.decodeIfPresent(Bool.self, forKey: .muteOutput) ?? false
         reconnectOnUnlock = try c.decodeIfPresent(Bool.self, forKey: .reconnectOnUnlock) ?? false
@@ -221,6 +233,21 @@ public struct ManagedDevice: Codable, Equatable, Sendable {
         self.kind = kind
         self.managed = managed
         self.rule = (rule ?? DeviceRule.defaultRule(for: kind)).sanitized(for: kind)
+    }
+
+    enum CodingKeys: String, CodingKey { case address, name, kind, managed, rule }
+
+    /// Only the address is required. An unknown kind becomes `.other` (refreshed from the live device
+    /// on the next check) and a missing or unreadable rule falls back to the default for the kind.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let address = try c.decode(String.self, forKey: .address)
+        let kind = (try? c.decodeIfPresent(DeviceKind.self, forKey: .kind)) ?? .other
+        self.init(address: address,
+                  name: (try? c.decodeIfPresent(String.self, forKey: .name)) ?? address,
+                  kind: kind,
+                  managed: (try? c.decodeIfPresent(Bool.self, forKey: .managed)) ?? false,
+                  rule: try? c.decodeIfPresent(DeviceRule.self, forKey: .rule))
     }
 }
 
@@ -253,9 +280,22 @@ public struct AppConfig: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? AppConfig.currentVersion
-        devices = try c.decodeIfPresent([String: ManagedDevice].self, forKey: .devices) ?? [:]
-        pausedUntil = try c.decodeIfPresent(Date.self, forKey: .pausedUntil)
-        checkIntervalSeconds = try c.decodeIfPresent(Double.self, forKey: .checkIntervalSeconds) ?? 30
+        version = (try? c.decodeIfPresent(Int.self, forKey: .version)) ?? AppConfig.currentVersion
+        // Decode devices one by one so a single unreadable entry does not drop the others.
+        let lossy = (try? c.decodeIfPresent([String: LossyDevice].self, forKey: .devices)) ?? [:]
+        var devices: [String: ManagedDevice] = [:]
+        for case let device? in lossy.values.map(\.device) { devices[device.address] = device }
+        self.devices = devices
+        pausedUntil = try? c.decodeIfPresent(Date.self, forKey: .pausedUntil)
+        checkIntervalSeconds = (try? c.decodeIfPresent(Double.self, forKey: .checkIntervalSeconds)) ?? 30
+    }
+}
+
+/// Wraps one device entry so a decoding failure becomes nil instead of failing the whole dictionary.
+private struct LossyDevice: Decodable {
+    let device: ManagedDevice?
+
+    init(from decoder: Decoder) throws {
+        device = try? ManagedDevice(from: decoder)
     }
 }
