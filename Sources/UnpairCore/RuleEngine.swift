@@ -57,7 +57,8 @@ public enum EngineAction: Equatable, Sendable {
     case disconnect(address: String, name: String, muteOutput: Bool, reason: String)
     /// Mute without disconnecting (rule has mute but not disconnect).
     case mute(address: String, name: String, reason: String)
-    /// The device came back after Unpair muted the Mac while dropping it: put the previous mute state back.
+    /// Unpair muted the Mac for this device and the user is back (or the device reconnected):
+    /// put the previous mute state back.
     case restoreMute(address: String, name: String)
     case reconnect(address: String, name: String, reason: String)
     /// The device keeps coming back while the user is away; Unpair leaves it alone until they return.
@@ -88,8 +89,11 @@ public struct RuleEngine: Sendable {
     public private(set) var lastFiredAt: [String: Date] = [:]
     /// When Unpair last disconnected each device.
     public private(set) var droppedAt: [String: Date] = [:]
-    /// Devices Unpair muted the Mac for while dropping them; the mute is restored when they reconnect.
-    public private(set) var mutedFor: Set<String> = []
+    /// When Unpair muted the Mac for each device. The mute is restored when the device reconnects, or on
+    /// the first input after the mute (screen unlocked): the user is back, even if the device never is.
+    public private(set) var mutedAt: [String: Date] = [:]
+    /// Devices Unpair muted the Mac for.
+    public var mutedFor: Set<String> { Set(mutedAt.keys) }
     /// Devices we disconnected because of lid/lock, eligible for reconnect on unlock.
     public private(set) var awaitingReconnect: Set<String> = []
     /// Devices whose rule currently holds; mute-only rules act once per episode.
@@ -103,6 +107,17 @@ public struct RuleEngine: Sendable {
     private var wasLockedOrClosed = false
 
     public init() {}
+
+    /// Mutes that outlived the previous run (quit, crash, update): restore them like any other.
+    /// `now` is the launch time: input after it counts as the user being back.
+    public mutating func adoptMuted(_ addresses: Set<String>, at now: Date) {
+        for a in addresses.map(normalizeAddress) where mutedAt[a] == nil { mutedAt[a] = now }
+    }
+
+    /// The user unmuted from the UI: nothing left to restore.
+    public mutating func forgetMuted() {
+        mutedAt.removeAll()
+    }
 
     /// The Mac slept, or this login session was in the background: wall-clock time jumped without any
     /// samples. Restart every silence window from `now` so nothing looks "silent for 8 hours" right after
@@ -169,16 +184,16 @@ public struct RuleEngine: Sendable {
     /// Advances the engine by one check and returns the actions to perform.
     public mutating func tick(signals s: SystemSignals, devices: [DeviceSnapshot], config: AppConfig) -> [EngineAction] {
         var actions: [EngineAction] = []
+        let names = Dictionary(devices.map { ($0.address, $0.name) }, uniquingKeysWith: { first, _ in first })
 
         // Track connection times and per-device audio; forget devices that went away.
         var connectedNow = Set<String>()
+        var restore = Set<String>()
         for d in devices where d.isConnected {
             connectedNow.insert(d.address)
             if connectedSince[d.address] == nil {
                 connectedSince[d.address] = s.now
-                if mutedFor.remove(d.address) != nil {
-                    actions.append(.restoreMute(address: d.address, name: d.name))
-                }
+                if mutedAt[d.address] != nil { restore.insert(d.address) }
             }
             awaitingReconnect.remove(d.address)
             if s.audioRunning(for: d.address) { lastAudioAt[d.address] = s.now }
@@ -195,6 +210,17 @@ public struct RuleEngine: Sendable {
             dropsWhileAway.removeAll()
             gaveUpOn.removeAll()
             failedAttempts.removeAll()
+        }
+
+        // Input after a mute means the user is back at the Mac: undo it, even if the device never returns.
+        // A mute made while the user was still active (a silent-only or lock rule) waits for the next input.
+        if !s.screenLocked {
+            let lastInput = s.now.addingTimeInterval(-s.userIdleSeconds)
+            for (address, at) in mutedAt where lastInput > at { restore.insert(address) }
+        }
+        for address in restore.sorted() {
+            mutedAt[address] = nil
+            actions.append(.restoreMute(address: address, name: names[address] ?? address))
         }
 
         let lockedOrClosed = s.screenLocked || s.lidClosed
@@ -247,10 +273,11 @@ public struct RuleEngine: Sendable {
             if rule.disconnect {
                 if !isRetry { dropsWhileAway[d.address, default: 0] += 1 }
                 droppedAt[d.address] = s.now
-                if rule.muteOutput { mutedFor.insert(d.address) }
+                if rule.muteOutput { mutedAt[d.address] = s.now }
                 actions.append(.disconnect(address: d.address, name: d.name, muteOutput: rule.muteOutput, reason: reason))
                 if rule.reconnectOnUnlock && lockedOrClosed { awaitingReconnect.insert(d.address) }
             } else {
+                mutedAt[d.address] = s.now
                 actions.append(.mute(address: d.address, name: d.name, reason: reason))
             }
         }

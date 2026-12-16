@@ -41,12 +41,14 @@ final class AppModel: ObservableObject {
     @Published var showOtherDevices = false
     @Published private(set) var loginItemStatus: SMAppService.Status = .notRegistered
     @Published var launchAtLoginError: String?
+    /// Unpair muted the Mac and has not put it back yet; the popover offers to unmute.
+    @Published private(set) var mutedByUnpair = false
     let hasLid: Bool
 
     let store: ConfigStore
     private let bluetooth = BluetoothService()
     private let signals = SignalProvider()
-    private let muter = OutputMuter()
+    private let muter: OutputMuter
     private var engine = RuleEngine()
     private var timer: Timer?
     private var observers: [NSObjectProtocol] = []
@@ -60,12 +62,16 @@ final class AppModel: ObservableObject {
 
     init(store: ConfigStore = ConfigStore(directory: ConfigStore.defaultDirectory)) {
         self.store = store
+        self.muter = OutputMuter(stateURL: store.directory.appendingPathComponent("mute-state.json"))
         let loaded = store.loadConfigReportingProblems()
         self.config = loaded.config
         self.configProblem = loaded.problem
         self.activity = store.loadActivity()
         self.hasLid = signals.hasLid()
         icon.paused = config.isPaused(at: Date())
+        // A mute left over from an earlier run is restored like any other once the user is back.
+        engine.adoptMuted(muter.holders, at: Date())
+        mutedByUnpair = !muter.holders.isEmpty
         refreshLoginItem()
     }
 
@@ -231,22 +237,21 @@ final class AppModel: ObservableObject {
         for action in actions {
             switch action {
             case let .disconnect(address, name, mute, reason):
-                if mute { muter.mute() }
+                if mute { muter.mute(for: address) }
                 let ok = await bluetooth.disconnect(address)
                 addEvent(ok ? .disconnect : .error,
                          ok ? "Disconnected \(name) (\(reason))" : "Could not disconnect \(name) (\(reason))")
                 if mute {
                     // Output falls back to the Mac speakers once the device is gone; mute those too.
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
-                    muter.mute()
+                    muter.mute(for: address)
                 }
-            case let .mute(_, name, reason):
-                muter.mute()
+            case let .mute(address, name, reason):
+                muter.mute(for: address)
                 addEvent(.mute, "Muted output for \(name) (\(reason))")
-            case let .restoreMute(_, name):
-                if muter.hasSavedState {
-                    muter.restore()
-                    addEvent(.mute, "Restored mute state, \(name) is back")
+            case let .restoreMute(address, name):
+                if muter.restore(for: address) {
+                    addEvent(.mute, "Restored mute state for \(name)")
                 }
             case let .gaveUp(_, name, drops):
                 addEvent(.info, "\(name) keeps reconnecting (\(drops) drops), leaving it alone until you are back")
@@ -255,7 +260,16 @@ final class AppModel: ObservableObject {
                 addEvent(ok ? .reconnect : .error, ok ? "Reconnected \(name) (\(reason))" : "Could not reconnect \(name)")
             }
         }
+        mutedByUnpair = !muter.holders.isEmpty
         if !actions.isEmpty { refreshDevices() }
+    }
+
+    /// Undo every mute Unpair made, now.
+    func unmute() {
+        muter.restoreAll()
+        engine.forgetMuted()
+        mutedByUnpair = false
+        addEvent(.mute, "Unmuted (manual)")
     }
 
     // MARK: Manual actions
