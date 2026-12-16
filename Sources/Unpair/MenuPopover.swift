@@ -245,7 +245,7 @@ struct BluetoothOnboarding: View {
             Label("Bluetooth access", systemImage: "lock.shield")
                 .font(.headline)
             Text(model.bluetoothAccess == .denied
-                 ? "Unpair is not allowed to use Bluetooth. Turn it on for Unpair in Privacy & Security, then reopen the app."
+                 ? "Unpair is not allowed to use Bluetooth. Turn it on for Unpair in Privacy & Security; Unpair picks it up when you come back."
                  : "Unpair needs Bluetooth access to see your paired devices and disconnect the ones you choose. It never turns Bluetooth off.")
                 .font(.callout)
                 .foregroundStyle(.secondary)

@@ -87,8 +87,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func showSettings(device address: String?) {
-        // Close the menu bar popover first.
-        NSApp.windows.filter { $0.className.contains("MenuBarExtra") }.forEach { $0.orderOut(nil) }
+        // Close the menu bar popover first: it is the key window while its gear or a row is clicked.
+        if let popover = NSApp.keyWindow, popover !== settingsWindow { popover.orderOut(nil) }
         if let address { selection.pane = .device(address) }
         if settingsWindow == nil {
             let host = NSHostingController(rootView: SettingsView(model: model, selection: selection))
@@ -103,8 +103,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             settingsWindow = window
         }
         model.refreshLoginItem()
-        NSApp.activate(ignoringOtherApps: true)
+        // A menu bar app has no Dock icon; while its window is open it behaves like a normal app, so the
+        // window shows up in Cmd-Tab and Mission Control. `windowWillClose` switches back.
+        NSApp.setActivationPolicy(.regular)
+        if #available(macOS 14, *) { NSApp.activate() } else { NSApp.activate(ignoringOtherApps: true) }
         settingsWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === settingsWindow else { return }
+        NSApp.setActivationPolicy(.accessory)
     }
 
     func selectPane(_ pane: SettingsPane) {

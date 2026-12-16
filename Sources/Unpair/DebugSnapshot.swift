@@ -33,7 +33,8 @@ enum DebugSnapshot {
         write(render(popover), to: dir.appendingPathComponent("menubar-popover.png"))
 
         var panes: [(String, SettingsPane)] = [("settings-general", .general), ("settings-activity", .activity)]
-        if let hero = model.devices.first(where: { $0.name.contains("WH-1000XM3") }) ?? model.devices.first {
+        if let hero = model.devices.first(where: { $0.kind == .audio && $0.isConnected })
+            ?? model.devices.first(where: { $0.kind == .audio }) ?? model.devices.first {
             panes.insert(("settings-device", .device(hero.address)), at: 0)
         }
         if let input = model.devices.first(where: { $0.kind == .input && !$0.isLowEnergyOnly }) {
