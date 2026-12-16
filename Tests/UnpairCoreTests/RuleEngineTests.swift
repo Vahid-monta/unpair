@@ -306,6 +306,19 @@ struct EngineTests {
         #expect(engine.tick(signals: signals(at: 580, idle: 580), devices: [headphones()], config: cfg).count == 1)
     }
 
+    @Test func wakeRestartsSilenceWindows() {
+        var engine = RuleEngine()
+        let cfg = config(managedHeadphones())
+        _ = engine.tick(signals: signals(at: 0), devices: [headphones()], config: cfg)
+        // Mac sleeps for 8 hours with the headphones connected (e.g. lid closed on a dock),
+        // then wakes: without the reset this looks like 8 h of silence plus 8 h idle.
+        engine.resumeAfterGap(at: t0.addingTimeInterval(8 * 3600))
+        #expect(engine.silentSeconds(for: xm3, now: t0.addingTimeInterval(8 * 3600 + 30)) == 30)
+        #expect(engine.tick(signals: signals(at: 8 * 3600 + 30, idle: 30_000), devices: [headphones()], config: cfg).isEmpty)
+        // A full silent window after wake still fires.
+        #expect(engine.tick(signals: signals(at: 8 * 3600 + 330, idle: 30_300), devices: [headphones()], config: cfg).count == 1)
+    }
+
     @Test func pauseSuppressesActions() {
         var engine = RuleEngine()
         let cfg = config(managedHeadphones(), pausedUntil: t0.addingTimeInterval(3600))

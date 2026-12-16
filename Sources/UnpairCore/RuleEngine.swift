@@ -90,6 +90,14 @@ public struct RuleEngine: Sendable {
 
     public init() {}
 
+    /// The Mac slept, or this login session was in the background: wall-clock time jumped without any
+    /// samples. Restart every silence window from `now` so nothing looks "silent for 8 hours" right after
+    /// wake. Lock state is kept: an unlock after wake still reconnects devices dropped on lock.
+    public mutating func resumeAfterGap(at now: Date) {
+        for address in connectedSince.keys { connectedSince[address] = now }
+        lastAudioAt.removeAll()
+    }
+
     /// Seconds without audio on a device, counted from the later of its last audio and its connection time.
     /// Every sample in that span was silent, so the device stayed quiet for the whole window.
     public func silentSeconds(for address: String, now: Date) -> TimeInterval {
