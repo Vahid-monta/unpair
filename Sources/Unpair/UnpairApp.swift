@@ -59,9 +59,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     /// Snapshot mode: wait while the Bluetooth permission prompt is open (at most until `deadline`).
-    private func waitForAccess(deadline: Date, then: @escaping () -> Void) {
+    private func waitForAccess(deadline: Date, then: @escaping @MainActor () -> Void) {
         if model.bluetoothAccess != .requesting || Date() > deadline {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: then)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { MainActor.assumeIsolated { then() } }
             return
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.waitForAccess(deadline: deadline, then: then) }

@@ -45,6 +45,9 @@ final class AppModel: ObservableObject {
     private var timer: Timer?
     private var observers: [NSObjectProtocol] = []
     private var pendingTick = false
+    /// The actions of each check run one batch after the other, never interleaved: a disconnect waits
+    /// up to 10 s and the mute 2 s, and lock, timer and connect events can start checks meanwhile.
+    private var performing: Task<Void, Never>?
 
     init(store: ConfigStore = ConfigStore(directory: ConfigStore.defaultDirectory)) {
         self.store = store
@@ -167,8 +170,13 @@ final class AppModel: ObservableObject {
         lastCheck = s.now
         guard bluetoothAccess == .allowed else { return }
         let actions = engine.tick(signals: s, devices: devices, config: config)
+        guard !actions.isEmpty else { return }
         for a in actions { log.notice("action: \(String(describing: a), privacy: .public)") }
-        Task { await perform(actions) }
+        let previous = performing
+        performing = Task {
+            await previous?.value
+            await perform(actions)
+        }
     }
 
     private func perform(_ actions: [EngineAction]) async {
@@ -193,7 +201,7 @@ final class AppModel: ObservableObject {
                     addEvent(.mute, "Restored mute state, \(name) is back")
                 }
             case let .reconnect(address, name, reason):
-                let ok = bluetooth.reconnect(address)
+                let ok = await bluetooth.reconnect(address)
                 addEvent(ok ? .reconnect : .error, ok ? "Reconnected \(name) (\(reason))" : "Could not reconnect \(name)")
             }
         }
