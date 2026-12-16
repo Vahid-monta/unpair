@@ -75,6 +75,9 @@ struct DeviceRow: View {
                 .help(device.isConnected ? "Connected" : "Not connected")
         }
         .padding(.vertical, 2)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(device.name), \(device.isConnected ? "connected" : "not connected"), "
+            + (device.isLowEnergyOnly ? "Bluetooth LE, not supported" : managed ? "managed" : "not managed"))
         .opacity(device.isLowEnergyOnly ? 0.45 : 1)
         .help(device.isLowEnergyOnly ? DeviceIcon.lowEnergyHelp : "")
     }

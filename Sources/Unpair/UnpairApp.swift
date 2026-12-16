@@ -50,8 +50,8 @@ struct MenuBarLabel: View {
     @ObservedObject var state: MenuBarIconState
 
     var body: some View {
-        Image(systemName: state.paused ? "pause.circle" : "headphones")
-            .accessibilityLabel(state.paused ? "Unpair (paused)" : "Unpair")
+        Image(systemName: state.needsSetup ? "exclamationmark.circle" : state.paused ? "pause.circle" : "headphones")
+            .accessibilityLabel(state.needsSetup ? "Unpair (needs Bluetooth access)" : state.paused ? "Unpair (paused)" : "Unpair")
     }
 }
 

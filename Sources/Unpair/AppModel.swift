@@ -9,6 +9,8 @@ import UnpairCore
 /// Only what the menu bar icon needs, so the status item is not re-rendered on every check.
 final class MenuBarIconState: ObservableObject {
     @Published var paused = false
+    /// Bluetooth access is missing: nothing works until the user acts.
+    @Published var needsSetup = true
 }
 
 enum BluetoothAccess: Equatable {
@@ -32,7 +34,11 @@ final class AppModel: ObservableObject {
     @Published private(set) var activity: ActivityLog
     @Published private(set) var lastSignals: SystemSignals?
     @Published private(set) var lastCheck: Date?
-    @Published private(set) var bluetoothAccess: BluetoothAccess = .notDetermined
+    @Published private(set) var bluetoothAccess: BluetoothAccess = .notDetermined {
+        didSet { icon.needsSetup = bluetoothAccess != .allowed }
+    }
+    /// Popover: the collapsed group of devices that are neither managed nor connected is open.
+    @Published var showOtherDevices = false
     @Published private(set) var loginItemStatus: SMAppService.Status = .notRegistered
     @Published var launchAtLoginError: String?
     let hasLid: Bool
@@ -184,6 +190,9 @@ final class AppModel: ObservableObject {
     }
 
     var managedCount: Int { config.devices.values.filter(\.managed).count }
+
+    /// Managed devices that are still paired; the popover counts these, not stale config entries.
+    var pairedManagedCount: Int { devices.filter { isManaged($0) }.count }
 
     var isPaused: Bool { config.isPaused(at: Date()) }
 
