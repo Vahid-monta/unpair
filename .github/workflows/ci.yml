@@ -22,3 +22,4 @@ jobs:
         run: |
           plutil -lint build/Unpair.app/Contents/Info.plist
           codesign --verify --strict build/Unpair.app
+          lipo build/Unpair.app/Contents/MacOS/Unpair -verify_arch arm64 x86_64

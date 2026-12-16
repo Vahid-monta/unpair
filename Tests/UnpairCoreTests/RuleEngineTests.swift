@@ -105,6 +105,51 @@ struct PresetTests {
         #expect(DeviceRule(triggers: Triggers()).summary(for: .other) == "No triggers")
     }
 
+    @Test func ignoredAudioAppsRoundTripAndOldRulesLoad() throws {
+        var r = DeviceRule.preset(.audio)
+        r.ignoredAudioApps = ["com.google.Chrome", "afplay"]
+        #expect(try JSONDecoder().decode(DeviceRule.self, from: JSONEncoder().encode(r)) == r)
+        let old = #"{"triggers":{"macIdle":true,"noAudio":true,"lidClosed":false,"screenLocked":false}}"#
+        #expect(try JSONDecoder().decode(DeviceRule.self, from: Data(old.utf8)).ignoredAudioApps.isEmpty)
+    }
+
+    @Test func editorHelpers() {
+        // Desktops: the lid trigger is left out of the summary.
+        #expect(DeviceRule.preset(.input).summary(for: .input, hasLid: false) == "Locked: disconnect")
+        // A rule without actions says so.
+        #expect(DeviceRule(triggers: Triggers(macIdle: true), disconnect: false).summary(for: .other) == "Idle 5 min: does nothing")
+        #expect(DeviceRule(triggers: Triggers(macIdle: true), disconnect: false).doesNothing)
+        // All-day windows are not shown as "10:00 to 10:00".
+        var r = DeviceRule(triggers: Triggers(macIdle: true), idleMinutes: 15)
+        r.timeWindow = TimeWindow(startMinute: 600, endMinute: 600)
+        #expect(r.summary(for: .other) == "Idle 15 min: disconnect")
+        // Playback warning.
+        #expect(DeviceRule(triggers: Triggers(macIdle: true)).canFireDuringPlayback(for: .audio))
+        #expect(DeviceRule(triggers: Triggers(macIdle: true, noAudio: true), match: .any).canFireDuringPlayback(for: .audio))
+        #expect(!DeviceRule.preset(.audio).canFireDuringPlayback(for: .audio))
+        #expect(!DeviceRule(triggers: Triggers(macIdle: true)).canFireDuringPlayback(for: .other))
+    }
+
+    @Test func summaryFollowsTheMatchMode() {
+        let both = Triggers(macIdle: true, noAudio: true)
+        #expect(DeviceRule(triggers: both, match: .any).summary(for: .audio) == "Idle 5 min or silent 5 min: disconnect")
+        #expect(DeviceRule(triggers: Triggers(macIdle: true, noAudio: true, screenLocked: true), match: .any)
+            .summary(for: .audio) == "Idle 5 min or silent 5 min or locked: disconnect")
+        #expect(DeviceRule(triggers: Triggers(macIdle: true, noAudio: true, screenLocked: true), match: .all)
+            .summary(for: .audio) == "Idle and silent 5 min and locked: disconnect")
+        #expect(DeviceRule(triggers: Triggers(noAudio: true, screenLocked: true), match: .all)
+            .summary(for: .audio) == "Silent 5 min and locked: disconnect")
+        #expect(DeviceRule(triggers: Triggers(macIdle: true), idleMinutes: 15).summary(for: .other) == "Idle 15 min: disconnect")
+    }
+
+    /// Every summary for "any" must describe a rule that fires on each listed trigger alone.
+    @Test func anySummaryNeverClaimsAConjunction() {
+        for idle in [false, true] { for silent in [false, true] { for lid in [false, true] { for lock in [false, true] {
+            let r = DeviceRule(triggers: Triggers(macIdle: idle, noAudio: silent, lidClosed: lid, screenLocked: lock), match: .any)
+            #expect(!r.summary(for: .audio).contains(" and "))
+        }}}}
+    }
+
     @Test func reconnectNeedsLockOrLidTrigger() {
         let r = DeviceRule(triggers: Triggers(macIdle: true), reconnectOnUnlock: true).sanitized(for: .audio)
         #expect(!r.reconnectOnUnlock)
@@ -306,6 +351,19 @@ struct EngineTests {
         #expect(engine.tick(signals: signals(at: 580, idle: 580), devices: [headphones()], config: cfg).count == 1)
     }
 
+    @Test func wakeRestartsSilenceWindows() {
+        var engine = RuleEngine()
+        let cfg = config(managedHeadphones())
+        _ = engine.tick(signals: signals(at: 0), devices: [headphones()], config: cfg)
+        // Mac sleeps for 8 hours with the headphones connected (e.g. lid closed on a dock),
+        // then wakes: without the reset this looks like 8 h of silence plus 8 h idle.
+        engine.resumeAfterGap(at: t0.addingTimeInterval(8 * 3600))
+        #expect(engine.silentSeconds(for: xm3, now: t0.addingTimeInterval(8 * 3600 + 30)) == 30)
+        #expect(engine.tick(signals: signals(at: 8 * 3600 + 30, idle: 30_000), devices: [headphones()], config: cfg).isEmpty)
+        // A full silent window after wake still fires.
+        #expect(engine.tick(signals: signals(at: 8 * 3600 + 330, idle: 30_300), devices: [headphones()], config: cfg).count == 1)
+    }
+
     @Test func pauseSuppressesActions() {
         var engine = RuleEngine()
         let cfg = config(managedHeadphones(), pausedUntil: t0.addingTimeInterval(3600))
@@ -313,6 +371,44 @@ struct EngineTests {
         #expect(engine.tick(signals: signals(at: 600, idle: 600), devices: [headphones()], config: cfg).isEmpty)
         // Pause expired.
         #expect(engine.tick(signals: signals(at: 3700, idle: 3700), devices: [headphones()], config: cfg).count == 1)
+    }
+
+    @Test func devicePauseOnlyAffectsThatDevice() {
+        var engine = RuleEngine()
+        var hp = managedHeadphones()
+        hp.pausedUntil = t0.addingTimeInterval(3600)
+        let other = ManagedDevice(address: keyboard, name: "Speaker", kind: .other, managed: true,
+                                  rule: DeviceRule(triggers: Triggers(macIdle: true), idleMinutes: 5))
+        let cfg = config(hp, other)
+        let speaker = DeviceSnapshot(address: keyboard, name: "Speaker", kind: .other, isConnected: true)
+        _ = engine.tick(signals: signals(at: 0), devices: [headphones(), speaker], config: cfg)
+        let a = engine.tick(signals: signals(at: 600, idle: 600), devices: [headphones(), speaker], config: cfg)
+        #expect(a.count == 1)
+        if case let .disconnect(address, _, _, _) = a.first { #expect(address == keyboard) }
+        #expect(cfg.isPaused(xm3, at: t0.addingTimeInterval(600)))
+        // Device pause over.
+        #expect(engine.tick(signals: signals(at: 3700, idle: 3700), devices: [headphones()], config: cfg).count == 1)
+    }
+
+    @Test func pauseHelpers() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "UTC")!
+        let evening = Date(timeIntervalSince1970: 1_800_000_000) // 2027-01-15 08:00 UTC
+        let morning = AppConfig.next(hour: 8, after: evening.addingTimeInterval(1), calendar: cal)
+        #expect(morning == evening.addingTimeInterval(86_400))
+        #expect(AppConfig.next(hour: 9, after: evening, calendar: cal) == evening.addingTimeInterval(3600))
+        #expect(!AppConfig(pausedUntil: AppConfig.indefinitely).isPaused(at: AppConfig.indefinitely))
+        #expect(AppConfig(pausedUntil: AppConfig.indefinitely).isPaused(at: Date()))
+    }
+
+    @Test func devicePauseSurvivesSaveAndOldFilesLoad() throws {
+        var hp = managedHeadphones()
+        hp.pausedUntil = Date(timeIntervalSince1970: 1_900_000_000)
+        let data = try JSONEncoder().encode(hp)
+        #expect(try JSONDecoder().decode(ManagedDevice.self, from: data) == hp)
+        // A v0.1 entry without the field still loads.
+        let old = #"{"address":"38-18-4c-e9-eb-2c","name":"XM3","kind":"audio","managed":true,"rule":{"triggers":{"macIdle":true,"noAudio":true,"lidClosed":false,"screenLocked":false}}}"#
+        #expect(try JSONDecoder().decode(ManagedDevice.self, from: Data(old.utf8)).pausedUntil == nil)
     }
 
     @Test func cooldownPreventsRepeatedDisconnects() {
@@ -325,6 +421,58 @@ struct EngineTests {
         #expect(engine.tick(signals: signals(at: 430, idle: 430), devices: [headphones()], config: cfg).count == 1)
     }
 
+    @Test func failedDisconnectsBackOff() {
+        var engine = RuleEngine()
+        let cfg = config(managedHeadphones())
+        var attempts: [TimeInterval] = []
+        var t: TimeInterval = 0
+        while t <= 3600 {
+            // The device never leaves: every disconnect fails.
+            let a = engine.tick(signals: signals(at: t, idle: 100_000), devices: [headphones()], config: cfg)
+            if a.contains(where: { if case .disconnect = $0 { return true }; return false }) { attempts.append(t) }
+            t += 30
+        }
+        // 2, 4, 8, 16 then 30 min apart: a handful per hour instead of one every two minutes.
+        #expect(attempts.count <= 6)
+        #expect(attempts.count >= 4)
+        #expect(!engine.gaveUpOn.contains(xm3)) // retries are not "drops"
+    }
+
+    @Test func userActivityResetsBackOff() {
+        var engine = RuleEngine()
+        let cfg = config(managedHeadphones(DeviceRule(triggers: Triggers(noAudio: true))))
+        _ = engine.tick(signals: signals(at: 0, idle: 100_000), devices: [headphones()], config: cfg)
+        #expect(engine.tick(signals: signals(at: 300, idle: 100_000), devices: [headphones()], config: cfg).count == 1)
+        #expect(engine.tick(signals: signals(at: 420, idle: 100_000), devices: [headphones()], config: cfg).count == 1)
+        #expect(engine.retryDelay(xm3) == 240)
+        _ = engine.tick(signals: signals(at: 450, idle: 5), devices: [headphones()], config: cfg)
+        #expect(engine.retryDelay(xm3) == 120)
+    }
+
+    @Test func deviceThatKeepsReconnectingIsLeftAloneUntilUserIsBack() {
+        var engine = RuleEngine()
+        let cfg = config(managedHeadphones())
+        var connected = true
+        var drops = 0
+        var gaveUp = 0
+        var t: TimeInterval = 0
+        while t < 4 * 3600 {
+            let a = engine.tick(signals: signals(at: t, idle: 100_000), devices: [headphones(connected: connected)], config: cfg)
+            for action in a {
+                if case .disconnect = action { drops += 1; connected = false }
+                if case .gaveUp(_, _, 3) = action { gaveUp += 1 }
+            }
+            if !a.contains(where: { if case .disconnect = $0 { return true }; return false }) && !connected { connected = true }
+            t += 30
+        }
+        #expect(drops == 3)
+        #expect(gaveUp == 1)
+        // The user is back: counters reset, and the rule applies again on the next away period.
+        _ = engine.tick(signals: signals(at: t, idle: 0), devices: [headphones()], config: cfg)
+        #expect(engine.gaveUpOn.isEmpty)
+        #expect(engine.dropsWhileAway.isEmpty)
+    }
+
     @Test func muteOnlyRuleFiresOncePerEpisode() {
         var engine = RuleEngine()
         let rule = DeviceRule(triggers: Triggers(macIdle: true), idleMinutes: 5, disconnect: false, muteOutput: true)
@@ -333,9 +481,66 @@ struct EngineTests {
         #expect(engine.tick(signals: signals(at: 300, idle: 300), devices: [headphones()], config: cfg)
             == [.mute(address: xm3, name: "Wahid WH-1000XM3", reason: "idle 5 min")])
         #expect(engine.tick(signals: signals(at: 900, idle: 900), devices: [headphones()], config: cfg).isEmpty)
-        // User comes back, then leaves again: new episode.
-        #expect(engine.tick(signals: signals(at: 960, idle: 0), devices: [headphones()], config: cfg).isEmpty)
+        // User comes back: the mute is undone. Then leaves again: new episode.
+        #expect(engine.tick(signals: signals(at: 960, idle: 0), devices: [headphones()], config: cfg)
+            == [.restoreMute(address: xm3, name: "Wahid WH-1000XM3")])
         #expect(engine.tick(signals: signals(at: 1260, idle: 300), devices: [headphones()], config: cfg).count == 1)
+    }
+
+    @Test func muteIsRestoredWhenUserIsBackEvenIfDeviceIsNot() {
+        var engine = RuleEngine()
+        var rule = DeviceRule.defaultRule(for: .audio)
+        rule.muteOutput = true
+        let cfg = config(managedHeadphones(rule))
+        _ = engine.tick(signals: signals(at: 0), devices: [headphones()], config: cfg)
+        #expect(engine.tick(signals: signals(at: 300, idle: 300), devices: [headphones()], config: cfg).count == 1)
+        // Still away: stays muted.
+        #expect(engine.tick(signals: signals(at: 600, idle: 600), devices: [headphones(connected: false)], config: cfg).isEmpty)
+        // Back at the Mac but the screen is still locked: not yet.
+        #expect(engine.tick(signals: signals(at: 630, idle: 5, locked: true), devices: [headphones(connected: false)], config: cfg).isEmpty)
+        // Unlocked and active, headphones still off: restored, once.
+        #expect(engine.tick(signals: signals(at: 660, idle: 5), devices: [headphones(connected: false)], config: cfg)
+            == [.restoreMute(address: xm3, name: "Wahid WH-1000XM3")])
+        #expect(engine.tick(signals: signals(at: 690, idle: 5), devices: [headphones()], config: cfg).isEmpty)
+    }
+
+    @Test func muteMadeWhileUserIsActiveWaitsForNewInput() {
+        // Silent-only rule: fires while the user is working (idle 10 s).
+        var engine = RuleEngine()
+        let rule = DeviceRule(triggers: Triggers(noAudio: true), muteOutput: true)
+        let cfg = config(managedHeadphones(rule))
+        _ = engine.tick(signals: signals(at: 0, idle: 0), devices: [headphones()], config: cfg)
+        #expect(engine.tick(signals: signals(at: 300, idle: 10), devices: [headphones()], config: cfg).count == 1)
+        // No input since the mute: stays muted.
+        #expect(engine.tick(signals: signals(at: 330, idle: 40), devices: [headphones(connected: false)], config: cfg).isEmpty)
+        // New input after the mute: restored.
+        #expect(engine.tick(signals: signals(at: 360, idle: 5), devices: [headphones(connected: false)], config: cfg)
+            == [.restoreMute(address: xm3, name: "Wahid WH-1000XM3")])
+    }
+
+    @Test func muteOnLidCloseWaitsForInputAfterIt() {
+        var engine = RuleEngine()
+        let rule = DeviceRule(triggers: Triggers(lidClosed: true), muteOutput: true)
+        let cfg = config(managedHeadphones(rule))
+        _ = engine.tick(signals: signals(at: 0, idle: 2), devices: [headphones()], config: cfg)
+        #expect(engine.tick(signals: signals(at: 30, idle: 3, lid: true), devices: [headphones()], config: cfg).count == 1)
+        #expect(engine.tick(signals: signals(at: 60, idle: 33, lid: true), devices: [headphones(connected: false)], config: cfg).isEmpty)
+    }
+
+    @Test func adoptedMuteFromAnEarlierRunIsRestored() {
+        var engine = RuleEngine()
+        engine.adoptMuted([xm3.uppercased()], at: t0)
+        // Unknown device name falls back to the address.
+        #expect(engine.tick(signals: signals(at: 0, idle: 3600), devices: [], config: AppConfig()).isEmpty)
+        #expect(engine.tick(signals: signals(at: 30, idle: 0), devices: [], config: AppConfig())
+            == [.restoreMute(address: xm3, name: xm3)])
+    }
+
+    @Test func forgetMutedDropsPendingRestores() {
+        var engine = RuleEngine()
+        engine.adoptMuted([xm3], at: t0)
+        engine.forgetMuted()
+        #expect(engine.tick(signals: signals(at: 0), devices: [headphones()], config: AppConfig()).isEmpty)
     }
 
     @Test func keyboardDisconnectsOnLockAndReconnectsOnUnlock() {
@@ -384,6 +589,110 @@ struct EngineTests {
     }
 }
 
+@Suite("Input device safety")
+struct InputSafetyTests {
+    let mouse = "11-22-33-44-55-66"
+
+    func kb(_ connected: Bool = true) -> DeviceSnapshot {
+        DeviceSnapshot(address: keyboard, name: "Keyboard", kind: .input, isConnected: connected, inputRole: .keyboard)
+    }
+
+    func mouseDevice(_ connected: Bool = true) -> DeviceSnapshot {
+        DeviceSnapshot(address: mouse, name: "Mouse", kind: .input, isConnected: connected, inputRole: .pointer)
+    }
+
+    func desktop(at t: TimeInterval, locked: Bool = true, keyboard: Bool = false, pointer: Bool = false) -> SystemSignals {
+        SystemSignals(now: t0.addingTimeInterval(t), userIdleSeconds: 0, audioPlaying: false, lidClosed: false,
+                      screenLocked: locked, minuteOfDay: 720, otherKeyboardAvailable: keyboard, otherPointerAvailable: pointer)
+    }
+
+    var cfg: AppConfig {
+        config(ManagedDevice(address: keyboard, name: "Keyboard", kind: .input, managed: true),
+               ManagedDevice(address: mouse, name: "Mouse", kind: .input, managed: true))
+    }
+
+    @Test func rolesFromClassOfDevice() {
+        #expect(InputRole.from(classOfDevice: 0x002540) == .keyboard)
+        #expect(InputRole.from(classOfDevice: 0x000540) == .keyboard) // Magic Keyboard with Numeric Keypad
+        #expect(InputRole.from(classOfDevice: 0x002580) == .pointer)
+        #expect(InputRole.from(classOfDevice: 0x0025C0) == .both)
+        #expect(InputRole.from(classOfDevice: 0x002508) == nil) // gamepad
+        #expect(InputRole.from(classOfDevice: 0x240404) == nil) // headset
+    }
+
+    @Test func desktopKeepsTheOnlyKeyboardAndMouseOnLock() {
+        var engine = RuleEngine()
+        _ = engine.tick(signals: desktop(at: 0, locked: false), devices: [kb(), mouseDevice()], config: cfg)
+        let a = engine.tick(signals: desktop(at: 30), devices: [kb(), mouseDevice()], config: cfg)
+        #expect(a == [.keptForSafety(address: keyboard, name: "Keyboard", reason: "no other keyboard to unlock the Mac with"),
+                      .keptForSafety(address: mouse, name: "Mouse", reason: "no other pointing device to unlock the Mac with")])
+        // Reported once per episode, never disconnected.
+        #expect(engine.tick(signals: desktop(at: 60), devices: [kb(), mouseDevice()], config: cfg).isEmpty)
+        #expect(engine.tick(signals: desktop(at: 600), devices: [kb(), mouseDevice()], config: cfg).isEmpty)
+    }
+
+    @Test func laptopWithLidOpenDisconnectsAsBefore() {
+        var engine = RuleEngine()
+        _ = engine.tick(signals: desktop(at: 0, locked: false, keyboard: true, pointer: true), devices: [kb(), mouseDevice()], config: cfg)
+        let a = engine.tick(signals: desktop(at: 30, keyboard: true, pointer: true), devices: [kb(), mouseDevice()], config: cfg)
+        #expect(a.count == 2)
+        #expect(a.allSatisfy { if case .disconnect = $0 { return true }; return false })
+    }
+
+    @Test func laptopLidClosedToSleepDisconnects() {
+        // Lid shut and the Mac going to sleep: the built-in keyboard is back once the lid opens.
+        var engine = RuleEngine()
+        let lid = { (t: TimeInterval, closed: Bool) in
+            SystemSignals(now: t0.addingTimeInterval(t), userIdleSeconds: 0, audioPlaying: false, lidClosed: closed,
+                          screenLocked: false, minuteOfDay: 720, otherKeyboardAvailable: true, otherPointerAvailable: true)
+        }
+        _ = engine.tick(signals: lid(0, false), devices: [kb(), mouseDevice()], config: cfg)
+        let a = engine.tick(signals: lid(30, true), devices: [kb(), mouseDevice()], config: cfg)
+        #expect(a.count == 2)
+        #expect(a.allSatisfy { if case .disconnect = $0 { return true }; return false })
+    }
+
+    @Test func secondKeyboardMayGoWhenOneStays() {
+        var engine = RuleEngine()
+        let other = "77-88-99-aa-bb-cc"
+        let kb2 = DeviceSnapshot(address: other, name: "Keyboard 2", kind: .input, isConnected: true, inputRole: .keyboard)
+        let cfg2 = config(ManagedDevice(address: keyboard, name: "Keyboard", kind: .input, managed: true),
+                          ManagedDevice(address: other, name: "Keyboard 2", kind: .input, managed: true))
+        _ = engine.tick(signals: desktop(at: 0, locked: false, pointer: true), devices: [kb(), kb2], config: cfg2)
+        let a = engine.tick(signals: desktop(at: 30, pointer: true), devices: [kb(), kb2], config: cfg2)
+        // Exactly one goes, one stays.
+        #expect(a.filter { if case .disconnect = $0 { return true }; return false }.count == 1)
+        #expect(a.filter { if case .keptForSafety = $0 { return true }; return false }.count == 1)
+    }
+
+    @Test func unmanagedOtherKeyboardStillCountsAsAWayIn() {
+        var engine = RuleEngine()
+        let other = "77-88-99-aa-bb-cc"
+        let spare = DeviceSnapshot(address: other, name: "Spare", kind: .input, isConnected: true, inputRole: .both)
+        _ = engine.tick(signals: desktop(at: 0, locked: false), devices: [kb(), mouseDevice(), spare], config: cfg)
+        let a = engine.tick(signals: desktop(at: 30), devices: [kb(), mouseDevice(), spare], config: cfg)
+        #expect(a.count == 2)
+        #expect(a.allSatisfy { if case .disconnect = $0 { return true }; return false })
+    }
+
+    @Test func gamepadHasNoRoleAndIsNotGuarded() {
+        var engine = RuleEngine()
+        let pad = DeviceSnapshot(address: keyboard, name: "Pad", kind: .input, isConnected: true)
+        let c = config(ManagedDevice(address: keyboard, name: "Pad", kind: .input, managed: true))
+        _ = engine.tick(signals: desktop(at: 0, locked: false), devices: [pad], config: c)
+        #expect(engine.tick(signals: desktop(at: 30), devices: [pad], config: c).count == 1)
+    }
+
+    @Test func keptStateResetsWhenRuleStopsHolding() {
+        var engine = RuleEngine()
+        _ = engine.tick(signals: desktop(at: 0, locked: false), devices: [kb()], config: cfg)
+        #expect(engine.tick(signals: desktop(at: 30), devices: [kb()], config: cfg).count == 1)
+        _ = engine.tick(signals: desktop(at: 60, locked: false), devices: [kb()], config: cfg)
+        // Next lock: reported again.
+        #expect(engine.tick(signals: desktop(at: 90), devices: [kb()], config: cfg).count == 1)
+    }
+}
+
 @Suite("Persistence")
 struct PersistenceTests {
     func tempStore() -> ConfigStore {
@@ -420,6 +729,105 @@ struct PersistenceTests {
         #expect(cfg.checkIntervalSeconds == 30)
         #expect(cfg.device(xm3)?.rule.idleMinutes == 5)
         #expect(cfg.device(xm3)?.rule.disconnect == true)
+    }
+
+    func writeConfig(_ json: String, to store: ConfigStore) throws {
+        try FileManager.default.createDirectory(at: store.directory, withIntermediateDirectories: true)
+        try json.data(using: .utf8)!.write(to: store.configURL)
+    }
+
+    func backups(in store: ConfigStore) -> [String] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: store.directory.path)) ?? [])
+            .filter { $0.hasPrefix("config.backup-") }
+    }
+
+    @Test func missingTriggerKeysDefaultToOff() throws {
+        let store = tempStore()
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        try writeConfig("""
+        {"devices":{"38-18-4c-e9-eb-2c":{"address":"38-18-4c-e9-eb-2c","name":"XM3","kind":"audio","managed":true,
+         "rule":{"triggers":{"macIdle":true}}}}}
+        """, to: store)
+        let loaded = store.loadConfigReportingProblems()
+        #expect(loaded.config.device(xm3)?.rule.triggers == Triggers(macIdle: true))
+        // Defaults were filled in: reported as a non-lossy format update, original kept.
+        guard case let .adjusted(backup?)? = loaded.problem else { Issue.record("expected adjusted"); return }
+        #expect(loaded.problem?.isLossy == false)
+        #expect(FileManager.default.fileExists(atPath: backup.path))
+    }
+
+    @Test func unknownValuesFallBackPerField() throws {
+        let store = tempStore()
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        try writeConfig("""
+        {"devices":{"38-18-4c-e9-eb-2c":{"address":"38-18-4c-e9-eb-2c","name":"XM3","kind":"wearable","managed":true,
+         "rule":{"match":"sequence","triggers":{"macIdle":true}}}}}
+        """, to: store)
+        let loaded = store.loadConfigReportingProblems()
+        let device = loaded.config.device(xm3)
+        guard case .adjusted(_?)? = loaded.problem else { Issue.record("per-field fallback must be reported"); return }
+        #expect(device?.kind == .other)
+        #expect(device?.rule.match == .all)
+        #expect(device?.managed == true)
+    }
+
+    @Test func oneBadDeviceDoesNotDropTheOthers() throws {
+        let store = tempStore()
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        try writeConfig("""
+        {"devices":{
+          "38-18-4c-e9-eb-2c":{"address":"38-18-4c-e9-eb-2c","name":"XM3","kind":"audio","managed":true,"rule":{}},
+          "broken":{"name":"no address"}}}
+        """, to: store)
+        let loaded = store.loadConfigReportingProblems()
+        #expect(loaded.config.devices.count == 1)
+        #expect(loaded.config.device(xm3)?.managed == true)
+        guard case let .skippedDevices(count, backup?)? = loaded.problem else { Issue.record("expected skippedDevices"); return }
+        #expect(count == 1)
+        #expect(FileManager.default.fileExists(atPath: backup.path))
+    }
+
+    @Test func unreadableFileIsBackedUpBeforeDefaults() throws {
+        let store = tempStore()
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        try writeConfig("{ not json", to: store)
+        let loaded = store.loadConfigReportingProblems()
+        #expect(loaded.config == AppConfig())
+        guard case let .unreadable(backup?)? = loaded.problem else { Issue.record("expected unreadable"); return }
+        #expect(try String(contentsOf: backup, encoding: .utf8) == "{ not json")
+        #expect(backups(in: store).count == 1)
+    }
+
+    @Test func newerVersionIsReportedAndBackedUp() throws {
+        let store = tempStore()
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        try writeConfig("""
+        {"version":99,"devices":{"38-18-4c-e9-eb-2c":{"address":"38-18-4c-e9-eb-2c","name":"XM3","kind":"audio","managed":true}}}
+        """, to: store)
+        let loaded = store.loadConfigReportingProblems()
+        #expect(loaded.config.device(xm3)?.managed == true)
+        guard case .newerVersion(99, _)? = loaded.problem else { Issue.record("expected newerVersion"); return }
+    }
+
+    @Test func failedBackupIsStillReported() throws {
+        let store = tempStore()
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: store.directory.path)
+            try? FileManager.default.removeItem(at: store.directory)
+        }
+        try writeConfig("{ not json", to: store)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: store.directory.path)
+        let loaded = store.loadConfigReportingProblems()
+        #expect(loaded.problem == .unreadable(backup: nil))
+        #expect(loaded.problem?.message.contains("will not be overwritten") == true)
+    }
+
+    @Test func healthyFileMakesNoBackup() throws {
+        let store = tempStore()
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        try store.save(config(managedHeadphones()))
+        #expect(store.loadConfigReportingProblems().problem == nil)
+        #expect(backups(in: store).isEmpty)
     }
 
     @Test func activityLogIsBounded() throws {
