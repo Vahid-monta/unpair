@@ -137,6 +137,10 @@ struct DeviceRuleEditor: View {
                         Toggle("No audio playing", isOn: binding(\.triggers.noAudio))
                     }
                     if device.kind != .input {
+                        Toggle("Display is asleep", isOn: binding(\.triggers.displayAsleep))
+                            .help("When the screens turn off after the delay set in System Settings > Lock Screen. Background jobs and AI agents do not keep this from happening.")
+                    }
+                    if device.kind != .input {
                         Picker("For at least", selection: binding(\.idleMinutes)) {
                             ForEach(DeviceRule.idleChoices, id: \.self) { Text("\($0) min").tag($0) }
                         }
@@ -155,6 +159,10 @@ struct DeviceRuleEditor: View {
                 } header: {
                     Text("When")
                 } footer: {
+                    if device.name.localizedCaseInsensitiveContains("airpods") {
+                        Text("AirPods sense when they are not worn and switch off by themselves; a rule is often not needed.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     if device.kind == .input {
                         Text(model.hasLid
                              ? "Input devices only use lid and lock triggers, so you can always wake the Mac with them."

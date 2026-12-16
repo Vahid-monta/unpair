@@ -70,15 +70,32 @@ public struct Triggers: Codable, Equatable, Sendable {
     public var noAudio: Bool
     public var lidClosed: Bool
     public var screenLocked: Bool
+    /// The displays went to sleep (Energy settings): the strongest "nobody is here" signal on a Mac
+    /// that never sleeps, and not reset by background jobs.
+    public var displayAsleep: Bool
 
-    public init(macIdle: Bool = false, noAudio: Bool = false, lidClosed: Bool = false, screenLocked: Bool = false) {
+    public init(macIdle: Bool = false, noAudio: Bool = false, lidClosed: Bool = false, screenLocked: Bool = false,
+                displayAsleep: Bool = false) {
         self.macIdle = macIdle
         self.noAudio = noAudio
         self.lidClosed = lidClosed
         self.screenLocked = screenLocked
+        self.displayAsleep = displayAsleep
     }
 
-    public var isEmpty: Bool { !(macIdle || noAudio || lidClosed || screenLocked) }
+    public var isEmpty: Bool { !(macIdle || noAudio || lidClosed || screenLocked || displayAsleep) }
+
+    // Tolerant decoding: files written before a trigger existed must keep loading.
+    enum CodingKeys: String, CodingKey { case macIdle, noAudio, lidClosed, screenLocked, displayAsleep }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        macIdle = try c.decodeIfPresent(Bool.self, forKey: .macIdle) ?? false
+        noAudio = try c.decodeIfPresent(Bool.self, forKey: .noAudio) ?? false
+        lidClosed = try c.decodeIfPresent(Bool.self, forKey: .lidClosed) ?? false
+        screenLocked = try c.decodeIfPresent(Bool.self, forKey: .screenLocked) ?? false
+        displayAsleep = try c.decodeIfPresent(Bool.self, forKey: .displayAsleep) ?? false
+    }
 }
 
 public enum RulePreset: String, Codable, Sendable, CaseIterable {
@@ -162,7 +179,9 @@ public struct DeviceRule: Codable, Equatable, Sendable {
             r.muteOutput = false
         }
         if kind == .input {
+            // Like idle: the keyboard and mouse are what wakes the display again.
             r.triggers.macIdle = false
+            r.triggers.displayAsleep = false
         }
         if !r.triggers.lidClosed && !r.triggers.screenLocked {
             r.reconnectOnUnlock = false
@@ -178,6 +197,7 @@ public struct DeviceRule: Codable, Equatable, Sendable {
         if r.triggers.macIdle && r.triggers.noAudio { parts.append("Idle and silent \(r.idleMinutes) min") }
         else if r.triggers.macIdle { parts.append("Idle \(r.idleMinutes) min") }
         else if r.triggers.noAudio { parts.append("Silent \(r.idleMinutes) min") }
+        if r.triggers.displayAsleep { parts.append("display asleep") }
         if r.triggers.lidClosed { parts.append("lid closed") }
         if r.triggers.screenLocked { parts.append("locked") }
         guard !parts.isEmpty else { return "No triggers" }

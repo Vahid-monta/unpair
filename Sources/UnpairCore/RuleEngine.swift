@@ -14,9 +14,11 @@ public struct SystemSignals: Equatable, Sendable {
     public var screenLocked: Bool
     /// Local minute of the day (0...1439), used for time windows.
     public var minuteOfDay: Int
+    /// All displays are asleep.
+    public var displayAsleep: Bool
 
     public init(now: Date, userIdleSeconds: TimeInterval, audioPlaying: Bool, deviceAudioRunning: [String: Bool] = [:],
-                lidClosed: Bool, screenLocked: Bool, minuteOfDay: Int) {
+                lidClosed: Bool, screenLocked: Bool, minuteOfDay: Int, displayAsleep: Bool = false) {
         self.now = now
         self.userIdleSeconds = userIdleSeconds
         self.audioPlaying = audioPlaying
@@ -24,6 +26,7 @@ public struct SystemSignals: Equatable, Sendable {
         self.lidClosed = lidClosed
         self.screenLocked = screenLocked
         self.minuteOfDay = minuteOfDay
+        self.displayAsleep = displayAsleep
     }
 
     /// Audio state for one device: its own output if known, else the fallback.
@@ -121,6 +124,9 @@ public struct RuleEngine: Sendable {
         }
         if rule.triggers.noAudio {
             results.append((!running && silentSeconds >= limit, "silent \(Int(silentSeconds / 60)) min"))
+        }
+        if rule.triggers.displayAsleep {
+            results.append((s.displayAsleep, "display asleep"))
         }
         if rule.triggers.lidClosed {
             results.append((s.lidClosed, "lid closed"))

@@ -73,6 +73,19 @@ final class AppModel: ObservableObject {
                 self?.tick()
             }
         })
+        let wnc = NSWorkspace.shared.notificationCenter
+        observers.append(wnc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.signals.notifiedDisplayAsleep = true
+                self?.tick()
+            }
+        })
+        observers.append(wnc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.signals.notifiedDisplayAsleep = false
+                self?.tick()
+            }
+        })
         scheduleTimer()
         switch CBManager.authorization {
         case .allowedAlways: bluetoothAllowed()

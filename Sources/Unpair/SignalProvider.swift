@@ -11,6 +11,8 @@ final class SignalProvider {
     /// Lock state from com.apple.screenIsLocked / screenIsUnlocked notifications, once one has arrived.
     /// Before that, the login session dictionary gives the state at launch.
     var notifiedLocked: Bool?
+    /// Display sleep from NSWorkspace screensDidSleep / screensDidWake, once one has arrived.
+    var notifiedDisplayAsleep: Bool?
 
     func current(devices: [DeviceSnapshot] = [], now: Date = Date()) -> SystemSignals {
         let comps = Calendar.current.dateComponents([.hour, .minute], from: now)
@@ -28,7 +30,8 @@ final class SignalProvider {
             deviceAudioRunning: perDevice,
             lidClosed: lidClosed(),
             screenLocked: screenLocked(),
-            minuteOfDay: (comps.hour ?? 0) * 60 + (comps.minute ?? 0)
+            minuteOfDay: (comps.hour ?? 0) * 60 + (comps.minute ?? 0),
+            displayAsleep: displayAsleep()
         )
     }
 
@@ -85,6 +88,11 @@ final class SignalProvider {
     func screenLocked() -> Bool {
         if let notified = notifiedLocked { return notified }
         return Self.sessionSaysLocked()
+    }
+
+    func displayAsleep() -> Bool {
+        if let notified = notifiedDisplayAsleep { return notified }
+        return CGDisplayIsAsleep(CGMainDisplayID()) != 0
     }
 
     static func sessionSaysLocked() -> Bool {

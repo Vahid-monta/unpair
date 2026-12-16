@@ -35,9 +35,10 @@ Triggers can be combined freely (all of them or any of them):
 - No audio on the device's own output for that long (audio devices only)
 - Lid closed (hidden on Macs without a lid)
 - Screen locked
+- Display asleep (the screens turned off after the delay in System Settings): the most reliable "nobody is here" signal on a Mac that never sleeps, since background jobs do not reset it
 - Only within a time window, for example 22:00 to 07:00
 
-Input devices never get the idle trigger, because you would have no way to wake the Mac once your keyboard and mouse are gone.
+Input devices never get the idle or display-asleep trigger, because you would have no way to wake the Mac once your keyboard and mouse are gone.
 
 Actions: disconnect, optionally mute the Mac output (off by default; the previous mute state comes back when the device reconnects), reconnect on unlock (lid and lock rules).
 
@@ -106,6 +107,7 @@ Every 30 seconds, and right away when the screen locks or unlocks or a device co
 
 - **Idle time**: `CGEventSource.secondsSinceLastEventType` for any input in the login session (no Input Monitoring permission), with `HIDIdleTime` from `IOHIDSystem` as a fallback.
 - **Audio on the device**: `kAudioDevicePropertyDeviceIsRunningSomewhere` on the headphones' own CoreAudio device, matched by the Bluetooth address in its UID. "No audio" only counts once the device has been silent for the whole window. Silence is counted from the later of the last audio and the moment the device connected, so a device you just turned on gets a fresh window.
+- **Display**: `NSWorkspace.screensDidSleepNotification` and `screensDidWakeNotification`, with `CGDisplayIsAsleep` at launch.
 - **Lid**: `AppleClamshellState` on `IOPMrootDomain`. Macs without that property have no lid, and the lid trigger is hidden.
 - **Screen lock**: the `com.apple.screenIsLocked` and `com.apple.screenIsUnlocked` notifications, plus the login session state read at launch.
 - **Devices**: `IOBluetoothDevice.pairedDevices()`, classified by their Bluetooth Class of Device, and `IOBluetoothDevice.register(forConnectNotifications:)` for reconnects.
