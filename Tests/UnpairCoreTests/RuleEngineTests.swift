@@ -325,6 +325,58 @@ struct EngineTests {
         #expect(engine.tick(signals: signals(at: 430, idle: 430), devices: [headphones()], config: cfg).count == 1)
     }
 
+    @Test func failedDisconnectsBackOff() {
+        var engine = RuleEngine()
+        let cfg = config(managedHeadphones())
+        var attempts: [TimeInterval] = []
+        var t: TimeInterval = 0
+        while t <= 3600 {
+            // The device never leaves: every disconnect fails.
+            let a = engine.tick(signals: signals(at: t, idle: 100_000), devices: [headphones()], config: cfg)
+            if a.contains(where: { if case .disconnect = $0 { return true }; return false }) { attempts.append(t) }
+            t += 30
+        }
+        // 2, 4, 8, 16 then 30 min apart: a handful per hour instead of one every two minutes.
+        #expect(attempts.count <= 6)
+        #expect(attempts.count >= 4)
+        #expect(!engine.gaveUpOn.contains(xm3)) // retries are not "drops"
+    }
+
+    @Test func userActivityResetsBackOff() {
+        var engine = RuleEngine()
+        let cfg = config(managedHeadphones(DeviceRule(triggers: Triggers(noAudio: true))))
+        _ = engine.tick(signals: signals(at: 0, idle: 100_000), devices: [headphones()], config: cfg)
+        #expect(engine.tick(signals: signals(at: 300, idle: 100_000), devices: [headphones()], config: cfg).count == 1)
+        #expect(engine.tick(signals: signals(at: 420, idle: 100_000), devices: [headphones()], config: cfg).count == 1)
+        #expect(engine.retryDelay(xm3) == 240)
+        _ = engine.tick(signals: signals(at: 450, idle: 5), devices: [headphones()], config: cfg)
+        #expect(engine.retryDelay(xm3) == 120)
+    }
+
+    @Test func deviceThatKeepsReconnectingIsLeftAloneUntilUserIsBack() {
+        var engine = RuleEngine()
+        let cfg = config(managedHeadphones())
+        var connected = true
+        var drops = 0
+        var gaveUp = 0
+        var t: TimeInterval = 0
+        while t < 4 * 3600 {
+            let a = engine.tick(signals: signals(at: t, idle: 100_000), devices: [headphones(connected: connected)], config: cfg)
+            for action in a {
+                if case .disconnect = action { drops += 1; connected = false }
+                if case .gaveUp(_, _, 3) = action { gaveUp += 1 }
+            }
+            if !a.contains(where: { if case .disconnect = $0 { return true }; return false }) && !connected { connected = true }
+            t += 30
+        }
+        #expect(drops == 3)
+        #expect(gaveUp == 1)
+        // The user is back: counters reset, and the rule applies again on the next away period.
+        _ = engine.tick(signals: signals(at: t, idle: 0), devices: [headphones()], config: cfg)
+        #expect(engine.gaveUpOn.isEmpty)
+        #expect(engine.dropsWhileAway.isEmpty)
+    }
+
     @Test func muteOnlyRuleFiresOncePerEpisode() {
         var engine = RuleEngine()
         let rule = DeviceRule(triggers: Triggers(macIdle: true), idleMinutes: 5, disconnect: false, muteOutput: true)

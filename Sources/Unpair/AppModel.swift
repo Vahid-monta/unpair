@@ -192,6 +192,8 @@ final class AppModel: ObservableObject {
                     muter.restore()
                     addEvent(.mute, "Restored mute state, \(name) is back")
                 }
+            case let .gaveUp(_, name, drops):
+                addEvent(.info, "\(name) keeps reconnecting (\(drops) drops), leaving it alone until you are back")
             case let .reconnect(address, name, reason):
                 let ok = bluetooth.reconnect(address)
                 addEvent(ok ? .reconnect : .error, ok ? "Reconnected \(name) (\(reason))" : "Could not reconnect \(name)")
