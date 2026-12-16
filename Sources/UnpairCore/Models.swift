@@ -151,6 +151,9 @@ public struct DeviceRule: Codable, Equatable, Sendable {
     public var disconnect: Bool
     public var muteOutput: Bool
     public var reconnectOnUnlock: Bool
+    /// Apps (bundle id, or process name for tools) whose open audio stream does not count as "audio
+    /// playing" for this device: browsers, call apps and audio utilities keep streams open while silent.
+    public var ignoredAudioApps: [String] = []
 
     public init(
         triggers: Triggers,
@@ -243,7 +246,7 @@ public struct DeviceRule: Codable, Equatable, Sendable {
 
     // Tolerant decoding so older config files keep loading as fields are added.
     enum CodingKeys: String, CodingKey {
-        case triggers, match, idleMinutes, timeWindow, disconnect, muteOutput, reconnectOnUnlock
+        case triggers, match, idleMinutes, timeWindow, disconnect, muteOutput, reconnectOnUnlock, ignoredAudioApps
     }
 
     public init(from decoder: Decoder) throws {
@@ -256,6 +259,7 @@ public struct DeviceRule: Codable, Equatable, Sendable {
         disconnect = try c.decodeIfPresent(Bool.self, forKey: .disconnect) ?? true
         muteOutput = try c.decodeIfPresent(Bool.self, forKey: .muteOutput) ?? false
         reconnectOnUnlock = try c.decodeIfPresent(Bool.self, forKey: .reconnectOnUnlock) ?? false
+        ignoredAudioApps = try c.decodeIfPresent([String].self, forKey: .ignoredAudioApps) ?? []
     }
 }
 

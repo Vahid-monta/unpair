@@ -11,16 +11,36 @@ final class SignalProvider {
     /// Lock state from com.apple.screenIsLocked / screenIsUnlocked notifications, once one has arrived.
     /// Before that, the login session dictionary gives the state at launch.
     var notifiedLocked: Bool?
+    /// From the last `current(...)`: apps with audio open on each connected audio device (macOS 14.2+).
+    private(set) var audioHolders: [String: [AudioDevices.Holder]] = [:]
+    /// Connected audio devices without a matching CoreAudio output: their rule uses the fallback signal.
+    private(set) var unmatchedAudio: Set<String> = []
 
-    func current(devices: [DeviceSnapshot] = [], now: Date = Date()) -> SystemSignals {
+    /// `ignoredApps`: per device address, holder keys that do not count as playing.
+    func current(devices: [DeviceSnapshot] = [], ignoredApps: [String: Set<String>] = [:], now: Date = Date()) -> SystemSignals {
         let comps = Calendar.current.dateComponents([.hour, .minute], from: now)
         var perDevice: [String: Bool] = [:]
+        var holders: [String: [AudioDevices.Holder]] = [:]
+        var unmatched = Set<String>()
         let outputs = AudioDevices.outputs()
+        let processes = AudioDevices.processHolders()
         for d in devices where d.isConnected && d.kind == .audio {
-            if let id = AudioDevices.match(address: d.address, name: d.name, in: outputs) {
+            guard let id = AudioDevices.match(address: d.address, name: d.name, in: outputs) else {
+                unmatched.insert(d.address)
+                continue
+            }
+            if let processes {
+                // Who has output running on this device; ignored apps do not count.
+                let onDevice = processes.filter { $0.devices.contains(id) }.map(\.holder)
+                holders[d.address] = onDevice
+                let ignored = ignoredApps[d.address] ?? []
+                perDevice[d.address] = onDevice.contains { !ignored.contains($0.key) }
+            } else {
                 perDevice[d.address] = AudioDevices.isRunningSomewhere(id)
             }
         }
+        audioHolders = holders
+        unmatchedAudio = unmatched
         let input = Self.nonBluetoothInput(builtInUsable: !inClamshellMode())
         return SystemSignals(
             now: now,
@@ -220,6 +240,54 @@ enum AudioDevices {
         var size = UInt32(MemoryLayout<UInt32>.size)
         var addr = address(kAudioDevicePropertyDeviceIsRunningSomewhere)
         return AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &running) == noErr && running != 0
+    }
+
+    /// An app with an output stream running.
+    struct Holder: Hashable {
+        let bundleID: String?
+        let pid: pid_t
+        let name: String
+        /// What the ignore list stores: the bundle id, or the process name for command line tools.
+        var key: String { bundleID ?? name }
+    }
+
+    /// Processes with output running and the devices they use, from the CoreAudio process objects.
+    /// Nil before macOS 14.2, where those do not exist: callers fall back to DeviceIsRunningSomewhere.
+    static func processHolders() -> [(holder: Holder, devices: Set<AudioObjectID>)]? {
+        var addr = address(kAudioHardwarePropertyProcessObjectList)
+        var size: UInt32 = 0
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        guard AudioObjectGetPropertyDataSize(system, &addr, 0, nil, &size) == noErr else { return nil }
+        var processes = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(system, &addr, 0, nil, &size, &processes) == noErr else { return nil }
+        return processes.compactMap { process in
+            guard uint32(process, kAudioProcessPropertyIsRunningOutput) == 1 else { return nil }
+            var devAddr = address(kAudioProcessPropertyDevices, kAudioObjectPropertyScopeOutput)
+            var devSize: UInt32 = 0
+            guard AudioObjectGetPropertyDataSize(process, &devAddr, 0, nil, &devSize) == noErr, devSize > 0 else { return nil }
+            var devices = [AudioObjectID](repeating: 0, count: Int(devSize) / MemoryLayout<AudioObjectID>.size)
+            guard AudioObjectGetPropertyData(process, &devAddr, 0, nil, &devSize, &devices) == noErr else { return nil }
+            let pid = pid_t(bitPattern: uint32(process, kAudioProcessPropertyPID) ?? 0)
+            let bundleID = string(process, kAudioProcessPropertyBundleID).flatMap { $0.isEmpty ? nil : $0 }
+            return (Holder(bundleID: bundleID, pid: pid, name: displayName(pid: pid, bundleID: bundleID)), Set(devices))
+        }
+    }
+
+    private static func uint32(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector) -> UInt32? {
+        var addr = address(selector)
+        var value: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        return AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &value) == noErr ? value : nil
+    }
+
+    /// "Google Chrome" for apps, the executable name for command line tools.
+    private static func displayName(pid: pid_t, bundleID: String?) -> String {
+        if pid > 0, let app = NSRunningApplication(processIdentifier: pid), let name = app.localizedName { return name }
+        var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        if pid > 0, proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 {
+            return URL(fileURLWithPath: String(cString: buffer)).lastPathComponent
+        }
+        return bundleID ?? "pid \(pid)"
     }
 
     static func isMuted(_ id: AudioObjectID) -> Bool? {

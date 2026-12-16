@@ -34,6 +34,10 @@ final class AppModel: ObservableObject {
     @Published private(set) var activity: ActivityLog
     @Published private(set) var lastSignals: SystemSignals?
     @Published private(set) var lastCheck: Date?
+    /// Per connected audio device: names of apps with audio open on it (macOS 14.2+).
+    @Published private(set) var audioHolders: [String: [AudioDevices.Holder]] = [:]
+    /// Connected audio devices Unpair could not match to a CoreAudio output.
+    @Published private(set) var unmatchedAudio: Set<String> = []
     @Published private(set) var bluetoothAccess: BluetoothAccess = .notDetermined {
         didSet { icon.needsSetup = bluetoothAccess != .allowed }
     }
@@ -237,7 +241,10 @@ final class AppModel: ObservableObject {
                 save()
             }
         }
-        let s = signals.current(devices: devices)
+        let ignored = config.devices.mapValues { Set($0.rule.ignoredAudioApps) }
+        let s = signals.current(devices: devices, ignoredApps: ignored)
+        if audioHolders != signals.audioHolders { audioHolders = signals.audioHolders }
+        if unmatchedAudio != signals.unmatchedAudio { unmatchedAudio = signals.unmatchedAudio }
         lastSignals = s
         lastCheck = s.now
         guard bluetoothAccess == .allowed, sessionActive else { return }
@@ -378,6 +385,15 @@ final class AppModel: ObservableObject {
         md.rule = rule.sanitized(for: d.kind)
         config.devices[d.address] = md
         save()
+    }
+
+    /// Stop (or start again) counting an app's open audio stream as "playing" on this device.
+    func setAudioApp(_ key: String, ignored: Bool, for d: DeviceSnapshot) {
+        var rule = managedDevice(for: d).rule
+        rule.ignoredAudioApps.removeAll { $0 == key }
+        if ignored { rule.ignoredAudioApps.append(key) }
+        setRule(d, rule)
+        tick()
     }
 
     func applyPreset(_ d: DeviceSnapshot, _ preset: RulePreset) {

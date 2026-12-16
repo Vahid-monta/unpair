@@ -161,6 +161,7 @@ struct DeviceRuleEditor: View {
                     }
                     if device.kind == .audio {
                         Toggle("No audio playing", isOn: binding(\.triggers.noAudio))
+                        AudioHoldersRow(model: model, device: device)
                     }
                     if device.kind != .input {
                         Picker("For at least", selection: binding(\.idleMinutes)) {
@@ -235,6 +236,37 @@ struct DeviceRuleEditor: View {
         case .audio: return preset == .audio
         case .input: return preset == .input
         case .other: return preset != .audio
+        }
+    }
+}
+
+/// Shows which apps keep the device's audio open, with a way to ignore them for "No audio playing".
+struct AudioHoldersRow: View {
+    @ObservedObject var model: AppModel
+    let device: DeviceSnapshot
+
+    var body: some View {
+        let ignored = model.managedDevice(for: device).rule.ignoredAudioApps
+        let holders = (model.audioHolders[device.address] ?? []).filter { !ignored.contains($0.key) }
+        if model.unmatchedAudio.contains(device.address) {
+            Text("Unpair cannot see this device's own audio output, so it uses the Mac's default output instead.")
+                .font(.caption).foregroundStyle(.orange)
+        }
+        ForEach(Array(Set(holders)).sorted { $0.name < $1.name }, id: \.self) { holder in
+            HStack {
+                Text("Audio open in \(holder.name)").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("Ignore") { model.setAudioApp(holder.key, ignored: true, for: device) }
+                    .controlSize(.small)
+                    .help("\(holder.name) keeps a stream open even when silent? Ignore it so \"No audio playing\" can hold.")
+            }
+        }
+        ForEach(ignored, id: \.self) { key in
+            HStack {
+                Text("Ignoring \(key)").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("Stop Ignoring") { model.setAudioApp(key, ignored: false, for: device) }.controlSize(.small)
+            }
         }
     }
 }
@@ -326,7 +358,13 @@ struct GeneralPane: View {
                     LabeledContent("Mac idle", value: "\(Int(s.userIdleSeconds / 60)) min")
                     LabeledContent("Default output running", value: s.audioPlaying ? "Yes" : "No")
                     ForEach(model.devices.filter { s.deviceAudioRunning[$0.address] != nil }) { d in
-                        LabeledContent("\(d.name) audio", value: s.deviceAudioRunning[d.address] == true ? "Running" : "Idle")
+                        let names = (model.audioHolders[d.address] ?? []).map(\.name)
+                        LabeledContent("\(d.name) audio", value: s.deviceAudioRunning[d.address] == true
+                                       ? (names.isEmpty ? "Running" : "Running (\(names.joined(separator: ", ")))")
+                                       : (names.isEmpty ? "Idle" : "Idle (ignoring \(names.joined(separator: ", ")))"))
+                    }
+                    ForEach(model.devices.filter { model.unmatchedAudio.contains($0.address) }) { d in
+                        LabeledContent("\(d.name) audio", value: "Not found, using default output")
                     }
                     if model.hasLid {
                         LabeledContent("Lid", value: s.lidClosed ? "Closed" : "Open")
