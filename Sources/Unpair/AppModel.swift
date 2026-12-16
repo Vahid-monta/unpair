@@ -45,6 +45,9 @@ final class AppModel: ObservableObject {
     private var timer: Timer?
     private var observers: [NSObjectProtocol] = []
     private var pendingTick = false
+    /// False while another user has the console (fast user switching): this session must not act on
+    /// devices the other user may be using, and its idle time says nothing about them.
+    private var sessionActive = true
 
     /// Set when config.json could not be fully read at launch; reported once `start()` runs.
     private let configProblem: ConfigLoadProblem?
@@ -78,6 +81,7 @@ final class AppModel: ObservableObject {
                 self?.tick()
             }
         })
+        observeWorkspace()
         scheduleTimer()
         switch CBManager.authorization {
         case .allowedAlways: bluetoothAllowed()
@@ -92,6 +96,38 @@ final class AppModel: ObservableObject {
             // but only once the original is safe in a backup.
             if problem.backup != nil { save() }
         }
+    }
+
+    private func observeWorkspace() {
+        let wnc = NSWorkspace.shared.notificationCenter
+        func on(_ name: Notification.Name, _ body: @escaping @MainActor (AppModel) -> Void) {
+            observers.append(wnc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { if let self { body(self) } }
+            })
+        }
+        on(NSWorkspace.willSleepNotification) { model in
+            log.notice("will sleep")
+            model.tick() // last chance for rules that hold right now
+        }
+        on(NSWorkspace.didWakeNotification) { model in
+            log.notice("did wake")
+            model.engine.resumeAfterGap(at: Date())
+            model.tick()
+        }
+        on(NSWorkspace.sessionDidResignActiveNotification) { model in
+            log.notice("session inactive, rules suspended")
+            model.sessionActive = false
+            model.addEvent(.info, "Another user is active, rules suspended")
+        }
+        on(NSWorkspace.sessionDidBecomeActiveNotification) { model in
+            log.notice("session active")
+            model.sessionActive = true
+            model.engine.resumeAfterGap(at: Date())
+            model.addEvent(.info, "Back in this session, rules active")
+            model.tick()
+        }
+        on(NSWorkspace.screensDidSleepNotification) { model in model.tick() }
+        on(NSWorkspace.screensDidWakeNotification) { model in model.tick() }
     }
 
     /// The first IOBluetooth call asks for permission and blocks until the user answers,
@@ -176,7 +212,7 @@ final class AppModel: ObservableObject {
         let s = signals.current(devices: devices)
         lastSignals = s
         lastCheck = s.now
-        guard bluetoothAccess == .allowed else { return }
+        guard bluetoothAccess == .allowed, sessionActive else { return }
         let actions = engine.tick(signals: s, devices: devices, config: config)
         for a in actions { log.notice("action: \(String(describing: a), privacy: .public)") }
         Task { await perform(actions) }

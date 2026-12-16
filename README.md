@@ -102,12 +102,13 @@ log show --last 1h --predicate 'subsystem == "io.github.vahid-almasi.unpair"'
 
 ## How it works
 
-Every 30 seconds, and right away when the screen locks or unlocks or a device connects, Unpair reads a few cheap system values:
+Every 30 seconds, and right away when the screen locks or unlocks, the display sleeps or wakes, the Mac is about to sleep or wakes, or a device connects or disconnects, Unpair reads a few cheap system values:
 
 - **Idle time**: `CGEventSource.secondsSinceLastEventType` for any input in the login session (no Input Monitoring permission), with `HIDIdleTime` from `IOHIDSystem` as a fallback.
 - **Audio on the device**: `kAudioDevicePropertyDeviceIsRunningSomewhere` on the headphones' own CoreAudio device, matched by the Bluetooth address in its UID. "No audio" only counts once the device has been silent for the whole window. Silence is counted from the later of the last audio and the moment the device connected, so a device you just turned on gets a fresh window.
 - **Lid**: `AppleClamshellState` on `IOPMrootDomain`. Macs without that property have no lid, and the lid trigger is hidden.
 - **Screen lock**: the `com.apple.screenIsLocked` and `com.apple.screenIsUnlocked` notifications, plus the login session state read at launch.
+- **Sleep and user switching**: after wake every silence window starts again, and while another user has the screen (fast user switching) Unpair does nothing, so it never drops headphones someone else is wearing.
 - **Devices**: `IOBluetoothDevice.pairedDevices()`, classified by their Bluetooth Class of Device, and `IOBluetoothDevice.register(forConnectNotifications:)` for reconnects.
 
 The rule engine (`Sources/UnpairCore`) is plain Swift with no system calls and is fully unit tested; the app injects these values and carries out the actions it returns. Disconnecting calls `IOBluetoothDevice.closeConnection()`, then polls `isConnected()` for about five seconds and retries once, because the call returns before the link is really gone.
