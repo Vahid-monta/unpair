@@ -75,6 +75,9 @@ struct DeviceRow: View {
                 .help(device.isConnected ? "Connected" : "Not connected")
         }
         .padding(.vertical, 2)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(device.name), \(device.isConnected ? "connected" : "not connected"), "
+            + (device.isLowEnergyOnly ? "Bluetooth LE, not supported" : managed ? "managed" : "not managed"))
         .opacity(device.isLowEnergyOnly ? 0.45 : 1)
         .help(device.isLowEnergyOnly ? DeviceIcon.lowEnergyHelp : "")
     }
@@ -145,6 +148,7 @@ struct DeviceRuleEditor: View {
                     }
                     if model.hasLid {
                         Toggle("Lid is closed", isOn: binding(\.triggers.lidClosed))
+                            .help("Only when closing the lid puts the Mac to sleep. In clamshell mode, with an external display, the lid does not count.")
                     }
                     Toggle("Screen is locked", isOn: binding(\.triggers.screenLocked))
                     Picker("Fire when", selection: binding(\.match)) {
@@ -156,9 +160,7 @@ struct DeviceRuleEditor: View {
                     Text("When")
                 } footer: {
                     if device.kind == .input {
-                        Text(model.hasLid
-                             ? "Input devices only use lid and lock triggers, so you can always wake the Mac with them."
-                             : "Input devices only use the lock trigger, so you can always wake the Mac with them.")
+                        Text("Input devices never use the idle trigger, and Unpair never disconnects the last keyboard or pointing device you could unlock the Mac with: if nothing built in or wired is available, the rule waits.")
                             .font(.caption).foregroundStyle(.secondary)
                     } else if rule.triggers.isEmpty {
                         Text("No triggers enabled, this rule never fires.").font(.caption).foregroundStyle(.orange)
@@ -169,7 +171,7 @@ struct DeviceRuleEditor: View {
                     Toggle("Disconnect the device", isOn: binding(\.disconnect))
                     if device.kind == .audio {
                         Toggle("Mute Mac output", isOn: binding(\.muteOutput))
-                            .help("Off by default. Mutes before disconnecting and again two seconds later, so the speakers stay silent. The previous mute state comes back when the device reconnects.")
+                            .help("Off by default. Mutes before disconnecting and again two seconds later, so the speakers stay silent. The previous mute state comes back when you are back at the Mac or the device reconnects.")
                     }
                     if rule.triggers.lidClosed || rule.triggers.screenLocked {
                         Toggle("Reconnect when unlocked", isOn: binding(\.reconnectOnUnlock))

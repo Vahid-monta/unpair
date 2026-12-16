@@ -2,17 +2,24 @@ class Unpair < Formula
   desc "Menu bar app that disconnects idle Bluetooth devices so their batteries survive"
   homepage "https://github.com/vahid-almasi/unpair"
   url "https://github.com/vahid-almasi/unpair/archive/refs/tags/v0.1.0.tar.gz"
-  sha256 "TODO"
+  # The tap (vahid-almasi/homebrew-tap) is the published copy; the release job prints the sha256 for it.
+  sha256 "90ec7c4cf386b2c8307a5ac4e00724cd0c187c72f5dc84196f61583a5225eefd"
   license "MIT"
   head "https://github.com/vahid-almasi/unpair.git", branch: "main"
 
   # Built from source on purpose: a locally compiled, ad-hoc signed app carries no quarantine flag,
   # so it opens without Gatekeeper prompts and without a paid Developer ID.
-  # Needs macOS 13 or newer (SMAppService); Info.plist enforces it at launch.
-  depends_on :macos
+  # MenuBarExtra and SMAppService need macOS 13.
+  depends_on macos: :ventura
 
   def install
+    # Package.swift uses swift-tools-version 6.0: older Command Line Tools fail with a confusing error.
+    swift_version = Utils.safe_popen_read("swift", "--version")[/Swift version (\d+)/, 1].to_i
+    odie "Unpair needs Swift 6 or newer. Update the Command Line Tools: softwareupdate --list" if swift_version < 6
+
     ENV["VERSION"] = version.to_s
+    # Build only for this Mac; the release zip is the universal build.
+    ENV["ARCHS"] = ""
     ENV["OUT_DIR"] = (buildpath/"build").to_s
     # SwiftPM's own sandbox cannot nest inside Homebrew's build sandbox.
     ENV["SWIFT_BUILD_FLAGS"] = "--disable-sandbox"
@@ -31,7 +38,12 @@ class Unpair < Formula
       set -euo pipefail
       dest="${1:-$HOME/Applications}"
       mkdir -p "$dest"
-      if pgrep -xq Unpair; then pkill -x Unpair || true; sleep 1; fi
+      if pgrep -xq Unpair; then
+        # Quit cleanly so pending settings are written, then make sure it is gone.
+        osascript -e 'quit app "Unpair"' >/dev/null 2>&1 || true
+        sleep 1
+        pkill -x Unpair || true
+      fi
       rm -rf "$dest/Unpair.app"
       ditto "#{opt_prefix}/Unpair.app" "$dest/Unpair.app"
       echo "Installed $dest/Unpair.app"
@@ -52,7 +64,11 @@ class Unpair < Formula
       Or just run it in place:
         open #{opt_prefix}/Unpair.app
 
-      Run `unpair-install` again after `brew upgrade unpair`.
+      Run `unpair-install` again after `brew upgrade unpair`, otherwise launch
+      at login keeps starting the old copy in ~/Applications.
+
+      Before `brew uninstall unpair`, switch off launch at login:
+        unpair --unregister-login-item
     EOS
   end
 
