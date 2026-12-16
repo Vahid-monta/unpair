@@ -37,7 +37,16 @@ struct SettingsView: View {
                 if let device = model.devices.first(where: { $0.address == address }) {
                     DeviceRuleEditor(model: model, device: device).id(address)
                 } else {
-                    placeholder("Device is no longer paired")
+                    VStack(spacing: 10) {
+                        Text("Device is no longer paired").foregroundStyle(.secondary)
+                        if model.config.devices[address] != nil {
+                            Button("Forget Its Settings") {
+                                model.forget(address)
+                                selection.pane = .general
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             case .activity:
                 ActivityPane(model: model)
@@ -298,7 +307,8 @@ struct GeneralPane: View {
                 if let last = model.lastCheck {
                     LabeledContent("Last check", value: AppModel.timeFormatter.string(from: last))
                 }
-                LabeledContent("Checks every", value: "\(Int(model.config.checkIntervalSeconds)) s")
+                LabeledContent("Checks every", value: "\(Int(max(15, model.config.checkIntervalSeconds))) s")
+                    .help("Also right away on lock, unlock and device connections. Set checkIntervalSeconds in config.json and restart Unpair to change it.")
                 HStack {
                     Spacer()
                     Button("Check Now") { model.tick() }
@@ -306,6 +316,20 @@ struct GeneralPane: View {
                         NSWorkspace.shared.activateFileViewerSelecting([model.store.configURL])
                     }
                 }
+            }
+            if !model.stalePairings.isEmpty {
+                Section("No longer paired") {
+                    ForEach(model.stalePairings, id: \.address) { md in
+                        HStack {
+                            Text(md.name)
+                            Spacer()
+                            Button("Forget") { model.forget(md.address) }
+                        }
+                    }
+                }
+            }
+            Section("About") {
+                LabeledContent("Version", value: model.versionText)
             }
             Section("Privacy") {
                 Text("Unpair never uses the network and never turns Bluetooth off, so Find My and Apple Watch unlock keep working. Settings and the activity log stay in ~/Library/Application Support/Unpair.")

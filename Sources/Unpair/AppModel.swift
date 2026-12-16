@@ -73,6 +73,11 @@ final class AppModel: ObservableObject {
                 self?.tick()
             }
         })
+        // Access granted in System Settings while Unpair runs: pick it up when the user comes back.
+        observers.append(NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification,
+                                                                object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.recheckBluetoothAccess() }
+        })
         scheduleTimer()
         switch CBManager.authorization {
         case .allowedAlways: bluetoothAllowed()
@@ -102,6 +107,13 @@ final class AppModel: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Denied or not asked yet, but System Settings now says allowed: start working without a relaunch.
+    func recheckBluetoothAccess() {
+        guard bluetoothAccess == .denied || bluetoothAccess == .notDetermined,
+              CBManager.authorization == .allowedAlways else { return }
+        bluetoothAllowed()
     }
 
     func openBluetoothPrivacySettings() {
@@ -156,6 +168,7 @@ final class AppModel: ObservableObject {
     }
 
     func tick() {
+        recheckBluetoothAccess()
         refreshDevices()
         if let until = config.pausedUntil, until <= Date() {
             config.pausedUntil = nil
@@ -244,6 +257,26 @@ final class AppModel: ObservableObject {
         md.rule = rule.sanitized(for: d.kind)
         config.devices[d.address] = md
         save()
+    }
+
+    /// Settings kept for devices that are no longer paired.
+    var stalePairings: [ManagedDevice] {
+        guard bluetoothAccess == .allowed else { return [] }
+        let paired = Set(devices.map(\.address))
+        return config.devices.values.filter { !paired.contains($0.address) }.sorted { $0.name < $1.name }
+    }
+
+    func forget(_ address: String) {
+        guard let md = config.devices.removeValue(forKey: normalizeAddress(address)) else { return }
+        addEvent(.info, "Forgot \(md.name)")
+        save()
+    }
+
+    var versionText: String {
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"] as? String ?? "dev"
+        let build = info?["CFBundleVersion"] as? String ?? "0"
+        return "\(version) (\(build))"
     }
 
     func applyPreset(_ d: DeviceSnapshot, _ preset: RulePreset) {
