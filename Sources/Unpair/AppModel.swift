@@ -318,7 +318,8 @@ final class AppModel: ObservableObject {
         var md = managedDevice(for: d)
         md.managed = managed
         config.devices[d.address] = md
-        addEvent(.info, managed ? "Managing \(d.name)" : "Stopped managing \(d.name)")
+        // Say what will happen, so switching a device on is never a silent surprise.
+        addEvent(.info, managed ? "Managing \(d.name): \(md.rule.summary(for: d.kind, hasLid: hasLid))" : "Stopped managing \(d.name)")
         save()
     }
 

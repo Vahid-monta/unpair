@@ -105,6 +105,23 @@ struct PresetTests {
         #expect(DeviceRule(triggers: Triggers()).summary(for: .other) == "No triggers")
     }
 
+    @Test func editorHelpers() {
+        // Desktops: the lid trigger is left out of the summary.
+        #expect(DeviceRule.preset(.input).summary(for: .input, hasLid: false) == "Locked: disconnect")
+        // A rule without actions says so.
+        #expect(DeviceRule(triggers: Triggers(macIdle: true), disconnect: false).summary(for: .other) == "Idle 5 min: does nothing")
+        #expect(DeviceRule(triggers: Triggers(macIdle: true), disconnect: false).doesNothing)
+        // All-day windows are not shown as "10:00 to 10:00".
+        var r = DeviceRule(triggers: Triggers(macIdle: true), idleMinutes: 15)
+        r.timeWindow = TimeWindow(startMinute: 600, endMinute: 600)
+        #expect(r.summary(for: .other) == "Idle 15 min: disconnect")
+        // Playback warning.
+        #expect(DeviceRule(triggers: Triggers(macIdle: true)).canFireDuringPlayback(for: .audio))
+        #expect(DeviceRule(triggers: Triggers(macIdle: true, noAudio: true), match: .any).canFireDuringPlayback(for: .audio))
+        #expect(!DeviceRule.preset(.audio).canFireDuringPlayback(for: .audio))
+        #expect(!DeviceRule(triggers: Triggers(macIdle: true)).canFireDuringPlayback(for: .other))
+    }
+
     @Test func summaryFollowsTheMatchMode() {
         let both = Triggers(macIdle: true, noAudio: true)
         #expect(DeviceRule(triggers: both, match: .any).summary(for: .audio) == "Idle 5 min or silent 5 min: disconnect")

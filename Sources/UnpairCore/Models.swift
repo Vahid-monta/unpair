@@ -68,6 +68,9 @@ public struct TimeWindow: Codable, Equatable, Sendable {
         self.endMinute = endMinute
     }
 
+    /// Start equal to end means the whole day.
+    public var isAllDay: Bool { startMinute == endMinute }
+
     public func contains(minuteOfDay m: Int) -> Bool {
         if startMinute == endMinute { return true }
         if startMinute < endMinute { return m >= startMinute && m < endMinute }
@@ -137,7 +140,7 @@ public enum RulePreset: String, Codable, Sendable, CaseIterable {
 }
 
 public struct DeviceRule: Codable, Equatable, Sendable {
-    public static let idleChoices = [5, 10, 15, 30]
+    public static let idleChoices = [5, 10, 15, 30, 60, 120]
 
     public var triggers: Triggers
     public var match: TriggerMatch
@@ -205,8 +208,10 @@ public struct DeviceRule: Codable, Equatable, Sendable {
     }
 
     /// Short human summary, e.g. "Idle and silent 5 min: disconnect, mute".
-    public func summary(for kind: DeviceKind) -> String {
-        let r = sanitized(for: kind)
+    /// `hasLid: false` (desktops) leaves out the lid trigger, which can never hold there.
+    public func summary(for kind: DeviceKind, hasLid: Bool = true) -> String {
+        var r = sanitized(for: kind)
+        if !hasLid { r.triggers.lidClosed = false }
         var parts: [String] = []
         // "Idle and silent" is only true when every trigger must hold; with "any" each one fires on its own.
         if r.triggers.macIdle && r.triggers.noAudio && r.match == .all { parts.append("Idle and silent \(r.idleMinutes) min") }
@@ -219,11 +224,21 @@ public struct DeviceRule: Codable, Equatable, Sendable {
         guard !parts.isEmpty else { return "No triggers" }
         var when = parts.joined(separator: r.match == .all ? " and " : " or ")
         when = when.prefix(1).uppercased() + when.dropFirst()
-        if let w = r.timeWindow { when += " (\(TimeWindow.label(w.startMinute)) to \(TimeWindow.label(w.endMinute)))" }
+        if let w = r.timeWindow, !w.isAllDay { when += " (\(TimeWindow.label(w.startMinute)) to \(TimeWindow.label(w.endMinute)))" }
         var then: [String] = []
         if r.disconnect { then.append("disconnect") }
         if r.muteOutput { then.append("mute") }
-        return then.isEmpty ? when : "\(when): \(then.joined(separator: ", "))"
+        return then.isEmpty ? "\(when): does nothing" : "\(when): \(then.joined(separator: ", "))"
+    }
+
+    /// The rule has no action, so it never changes anything.
+    public var doesNothing: Bool { !disconnect && !muteOutput }
+
+    /// An audio rule that can fire while audio is playing on the device: idle alone, or idle OR silent.
+    public func canFireDuringPlayback(for kind: DeviceKind) -> Bool {
+        let r = sanitized(for: kind)
+        guard kind == .audio, r.triggers.macIdle else { return false }
+        return !r.triggers.noAudio || r.match == .any
     }
 
     // Tolerant decoding so older config files keep loading as fields are added.
