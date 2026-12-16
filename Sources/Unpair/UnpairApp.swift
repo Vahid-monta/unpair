@@ -1,12 +1,31 @@
 import AppKit
+import ServiceManagement
 import SwiftUI
 import UnpairCore
 
-/// Entry point: `--status` prints what Unpair sees and exits; otherwise the menu bar app starts.
+/// Entry point. Command line flags print or change something and exit; otherwise the menu bar app starts.
+/// `--status` prints what Unpair sees, `--version` the version, and `--unregister-login-item` removes
+/// the launch at login entry (run it before uninstalling).
 @main
 enum Main {
     static func main() {
-        if CommandLine.arguments.contains("--status") {
+        let args = CommandLine.arguments
+        if args.contains("--version") {
+            let info = Bundle.main.infoDictionary
+            print("Unpair \(info?["CFBundleShortVersionString"] as? String ?? "dev") (\(info?["CFBundleVersion"] as? String ?? "0"))")
+            exit(0)
+        }
+        if args.contains("--unregister-login-item") {
+            do {
+                try SMAppService.mainApp.unregister()
+                print("Launch at login is off")
+            } catch {
+                // Not registered is the common case and fine.
+                print("Launch at login was not on (\(error.localizedDescription))")
+            }
+            exit(0)
+        }
+        if args.contains("--status") {
             MainActor.assumeIsolated { printStatus() }
             exit(0)
         }
@@ -31,8 +50,8 @@ struct MenuBarLabel: View {
     @ObservedObject var state: MenuBarIconState
 
     var body: some View {
-        Image(systemName: state.paused ? "pause.circle" : "headphones")
-            .accessibilityLabel(state.paused ? "Unpair (paused)" : "Unpair")
+        Image(systemName: state.needsSetup ? "exclamationmark.circle" : state.paused ? "pause.circle" : "headphones")
+            .accessibilityLabel(state.needsSetup ? "Unpair (needs Bluetooth access)" : state.paused ? "Unpair (paused)" : "Unpair")
     }
 }
 

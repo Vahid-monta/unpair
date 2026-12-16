@@ -10,7 +10,8 @@ let log = Logger(subsystem: "io.github.vahid-almasi.unpair", category: "unpair")
 @MainActor
 final class BluetoothService: NSObject {
     private var connectNotification: IOBluetoothUserNotification?
-    private var onConnect: ((String) -> Void)?
+    private var disconnectNotifications: [String: IOBluetoothUserNotification] = [:]
+    private var onChange: ((String) -> Void)?
 
     func pairedDevices() -> [DeviceSnapshot] {
         guard let list = IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] else { return [] }
@@ -32,9 +33,9 @@ final class BluetoothService: NSObject {
         }
     }
 
-    /// Calls `handler` with the device address whenever any Bluetooth device connects.
+    /// Calls `handler` with the device address whenever a Bluetooth device connects or disconnects.
     func observeConnections(_ handler: @escaping (String) -> Void) {
-        onConnect = handler
+        onChange = handler
         connectNotification?.unregister()
         connectNotification = IOBluetoothDevice.register(forConnectNotifications: self,
                                                          selector: #selector(deviceConnected(_:device:)))
@@ -43,7 +44,20 @@ final class BluetoothService: NSObject {
     @objc private func deviceConnected(_ note: IOBluetoothUserNotification, device: IOBluetoothDevice) {
         guard let address = device.addressString else { return }
         log.info("connect notification: \(device.nameOrAddress ?? address, privacy: .public)")
-        onConnect?(normalizeAddress(address))
+        let key = normalizeAddress(address)
+        // Per-device disconnect notifications only exist for a live connection: register on each connect.
+        disconnectNotifications[key]?.unregister()
+        disconnectNotifications[key] = device.register(forDisconnectNotification: self,
+                                                       selector: #selector(deviceDisconnected(_:device:)))
+        onChange?(key)
+    }
+
+    @objc private func deviceDisconnected(_ note: IOBluetoothUserNotification, device: IOBluetoothDevice) {
+        guard let address = device.addressString else { return }
+        log.info("disconnect notification: \(device.nameOrAddress ?? address, privacy: .public)")
+        let key = normalizeAddress(address)
+        disconnectNotifications.removeValue(forKey: key)?.unregister()
+        onChange?(key)
     }
 
     private func device(_ address: String) -> IOBluetoothDevice? {

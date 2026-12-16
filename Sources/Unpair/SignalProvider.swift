@@ -242,34 +242,96 @@ enum AudioDevices {
     }
 }
 
-/// Mutes the current default output and remembers each device's previous mute state so it can be restored.
+/// Mutes the current default output and remembers what to put back, per device Unpair muted it for.
+/// The record is saved to disk, so a quit, crash or update never leaves the Mac muted for good.
 @MainActor
 final class OutputMuter {
-    /// Previous mute state per audio device UID, recorded the first time Unpair mutes that device.
-    private var previous: [String: Bool] = [:]
-    private var usedAppleScript: Bool?
+    /// Key for the system volume fallback (outputs without a mute control).
+    static let systemKey = "system-volume"
 
-    var hasSavedState: Bool { !previous.isEmpty || usedAppleScript != nil }
+    struct Saved: Codable, Equatable {
+        /// Mute state before Unpair touched this output.
+        var wasMuted: Bool
+        /// Devices (normalized addresses) whose rule muted it; restored when the last one is done.
+        var holders: Set<String>
+    }
 
-    func mute() {
+    private let stateURL: URL
+    /// Keyed by audio device UID, or `systemKey`.
+    private(set) var saved: [String: Saved]
+
+    init(stateURL: URL) {
+        self.stateURL = stateURL
+        let data = try? Data(contentsOf: stateURL)
+        saved = data.flatMap { try? JSONDecoder().decode([String: Saved].self, from: $0) } ?? [:]
+    }
+
+    /// Devices Unpair currently holds a mute for.
+    var holders: Set<String> { saved.values.reduce(into: Set()) { $0.formUnion($1.holders) } }
+
+    func mute(for address: String) {
+        let holder = normalizeAddress(address)
+        defer { persist() }
         if let id = AudioDevices.defaultOutput(), let uid = AudioDevices.uid(of: id), let wasMuted = AudioDevices.isMuted(id) {
-            if previous[uid] == nil { previous[uid] = wasMuted }
+            hold(uid, wasMuted: wasMuted, by: holder)
             if AudioDevices.setMuted(id, true) { return }
         }
         // Devices without a mute control: fall back to the system volume.
-        if usedAppleScript == nil { usedAppleScript = Self.osascript("output muted of (get volume settings)") == "true" }
+        if saved[Self.systemKey] == nil {
+            hold(Self.systemKey, wasMuted: Self.osascript("output muted of (get volume settings)") == "true", by: holder)
+        } else {
+            hold(Self.systemKey, wasMuted: false, by: holder)
+        }
         _ = Self.osascript("set volume with output muted")
     }
 
-    /// Puts back the mute state each device had before Unpair touched it.
-    func restore() {
-        let outputs = AudioDevices.outputs()
-        for (uid, wasMuted) in previous {
-            if let out = outputs.first(where: { $0.uid == uid }) { AudioDevices.setMuted(out.id, wasMuted) }
+    /// Puts back what `address` muted, once no other device still needs that output muted.
+    /// Returns true when anything was restored or released.
+    @discardableResult
+    func restore(for address: String) -> Bool {
+        let holder = normalizeAddress(address)
+        let keys = saved.filter { $0.value.holders.contains(holder) }.map(\.key)
+        guard !keys.isEmpty else { return false }
+        for key in keys {
+            saved[key]?.holders.remove(holder)
+            if saved[key]?.holders.isEmpty == true, let entry = saved.removeValue(forKey: key) { put(key, back: entry.wasMuted) }
         }
-        previous.removeAll()
-        if let wasMuted = usedAppleScript, !wasMuted { _ = Self.osascript("set volume without output muted") }
-        usedAppleScript = nil
+        persist()
+        return true
+    }
+
+    /// The user asked to unmute: put everything back.
+    func restoreAll() {
+        for (key, entry) in saved { put(key, back: entry.wasMuted) }
+        saved.removeAll()
+        persist()
+    }
+
+    /// The first holder records the state before Unpair; later holders only join.
+    private func hold(_ key: String, wasMuted: Bool, by holder: String) {
+        if saved[key] == nil { saved[key] = Saved(wasMuted: wasMuted, holders: []) }
+        saved[key]?.holders.insert(holder)
+    }
+
+    private func put(_ key: String, back wasMuted: Bool) {
+        if key == Self.systemKey {
+            if !wasMuted { _ = Self.osascript("set volume without output muted") }
+            return
+        }
+        if let out = AudioDevices.outputs().first(where: { $0.uid == key }) { AudioDevices.setMuted(out.id, wasMuted) }
+    }
+
+    private func persist() {
+        do {
+            if saved.isEmpty {
+                if FileManager.default.fileExists(atPath: stateURL.path) { try FileManager.default.removeItem(at: stateURL) }
+            } else {
+                try FileManager.default.createDirectory(at: stateURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try JSONEncoder().encode(saved).write(to: stateURL, options: .atomic)
+            }
+        } catch {
+            log.error("could not save mute state: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     private static func osascript(_ script: String) -> String {

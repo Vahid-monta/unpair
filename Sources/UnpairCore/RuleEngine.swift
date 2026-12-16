@@ -68,11 +68,14 @@ public enum EngineAction: Equatable, Sendable {
     case disconnect(address: String, name: String, muteOutput: Bool, reason: String)
     /// Mute without disconnecting (rule has mute but not disconnect).
     case mute(address: String, name: String, reason: String)
-    /// The device came back after Unpair muted the Mac while dropping it: put the previous mute state back.
+    /// Unpair muted the Mac for this device and the user is back (or the device reconnected):
+    /// put the previous mute state back.
     case restoreMute(address: String, name: String)
     case reconnect(address: String, name: String, reason: String)
     /// The rule fired, but this is the last keyboard or pointer the user could unlock the Mac with.
     case keptForSafety(address: String, name: String, reason: String)
+    /// The device keeps coming back while the user is away; Unpair leaves it alone until they return.
+    case gaveUp(address: String, name: String, drops: Int)
 }
 
 public struct RuleEvaluation: Equatable, Sendable {
@@ -84,7 +87,13 @@ public struct RuleEvaluation: Equatable, Sendable {
 /// Stateful but deterministic rule engine. All inputs (time, signals, devices, config) are injected.
 public struct RuleEngine: Sendable {
     /// Minimum time between two disconnects of the same device while it stays connected.
+    /// Doubles after every attempt that left the device connected, up to `maxCooldown`.
     public var cooldown: TimeInterval = 120
+    public var maxCooldown: TimeInterval = 1800
+    /// Drops of one device while the user is away before Unpair stops (a device that reconnects by itself).
+    public var maxDropsWhileAway = 3
+    /// Input more recent than this means the user is at the Mac; resets the counters above.
+    public var userActiveIdleSeconds: TimeInterval = 60
     /// After Unpair dropped a device, a new connection (usually the user powering it on) is left alone this long.
     public var reconnectGrace: TimeInterval = 600
 
@@ -93,17 +102,45 @@ public struct RuleEngine: Sendable {
     public private(set) var lastFiredAt: [String: Date] = [:]
     /// When Unpair last disconnected each device.
     public private(set) var droppedAt: [String: Date] = [:]
-    /// Devices Unpair muted the Mac for while dropping them; the mute is restored when they reconnect.
-    public private(set) var mutedFor: Set<String> = []
+    /// When Unpair muted the Mac for each device. The mute is restored when the device reconnects, or on
+    /// the first input after the mute (screen unlocked): the user is back, even if the device never is.
+    public private(set) var mutedAt: [String: Date] = [:]
+    /// Devices Unpair muted the Mac for.
+    public var mutedFor: Set<String> { Set(mutedAt.keys) }
     /// Devices we disconnected because of lid/lock, eligible for reconnect on unlock.
     public private(set) var awaitingReconnect: Set<String> = []
     /// Devices whose rule currently holds; mute-only rules act once per episode.
     public private(set) var firingEpisode: Set<String> = []
     /// Input devices kept connected for safety in the current episode (reported once).
     public private(set) var keptForSafety: Set<String> = []
+    /// Disconnects of each device since the user was last active.
+    public private(set) var dropsWhileAway: [String: Int] = [:]
+    /// Devices Unpair gave up on until the user is active again.
+    public private(set) var gaveUpOn: Set<String> = []
+    /// Disconnect attempts in a row that left the device connected.
+    public private(set) var failedAttempts: [String: Int] = [:]
     private var wasLockedOrClosed = false
 
     public init() {}
+
+    /// Mutes that outlived the previous run (quit, crash, update): restore them like any other.
+    /// `now` is the launch time: input after it counts as the user being back.
+    public mutating func adoptMuted(_ addresses: Set<String>, at now: Date) {
+        for a in addresses.map(normalizeAddress) where mutedAt[a] == nil { mutedAt[a] = now }
+    }
+
+    /// The user unmuted from the UI: nothing left to restore.
+    public mutating func forgetMuted() {
+        mutedAt.removeAll()
+    }
+
+    /// The Mac slept, or this login session was in the background: wall-clock time jumped without any
+    /// samples. Restart every silence window from `now` so nothing looks "silent for 8 hours" right after
+    /// wake. Lock state is kept: an unlock after wake still reconnects devices dropped on lock.
+    public mutating func resumeAfterGap(at now: Date) {
+        for address in connectedSince.keys { connectedSince[address] = now }
+        lastAudioAt.removeAll()
+    }
 
     /// Seconds without audio on a device, counted from the later of its last audio and its connection time.
     /// Every sample in that span was silent, so the device stayed quiet for the whole window.
@@ -132,6 +169,12 @@ public struct RuleEngine: Sendable {
         if role.isKeyboard && !s.otherKeyboardAvailable && !others.contains(where: \.isKeyboard) { return "keyboard" }
         if role.isPointer && !s.otherPointerAvailable && !others.contains(where: \.isPointer) { return "pointing device" }
         return nil
+    }
+
+    /// Wait before retrying a disconnect that left the device connected.
+    public func retryDelay(_ address: String) -> TimeInterval {
+        let failures = failedAttempts[normalizeAddress(address), default: 0]
+        return min(maxCooldown, cooldown * pow(2, Double(failures)))
     }
 
     /// Pure evaluation of a single rule. `audioRunning` is the device's own audio state (defaults to the fallback).
@@ -169,16 +212,16 @@ public struct RuleEngine: Sendable {
     /// Advances the engine by one check and returns the actions to perform.
     public mutating func tick(signals s: SystemSignals, devices: [DeviceSnapshot], config: AppConfig) -> [EngineAction] {
         var actions: [EngineAction] = []
+        let names = Dictionary(devices.map { ($0.address, $0.name) }, uniquingKeysWith: { first, _ in first })
 
         // Track connection times and per-device audio; forget devices that went away.
         var connectedNow = Set<String>()
+        var restore = Set<String>()
         for d in devices where d.isConnected {
             connectedNow.insert(d.address)
             if connectedSince[d.address] == nil {
                 connectedSince[d.address] = s.now
-                if mutedFor.remove(d.address) != nil {
-                    actions.append(.restoreMute(address: d.address, name: d.name))
-                }
+                if mutedAt[d.address] != nil { restore.insert(d.address) }
             }
             awaitingReconnect.remove(d.address)
             if s.audioRunning(for: d.address) { lastAudioAt[d.address] = s.now }
@@ -189,6 +232,24 @@ public struct RuleEngine: Sendable {
             lastAudioAt[address] = nil
             firingEpisode.remove(address)
             keptForSafety.remove(address)
+            failedAttempts[address] = nil
+        }
+        // The user is at the Mac: every device gets a fresh start.
+        if s.userIdleSeconds < userActiveIdleSeconds {
+            dropsWhileAway.removeAll()
+            gaveUpOn.removeAll()
+            failedAttempts.removeAll()
+        }
+
+        // Input after a mute means the user is back at the Mac: undo it, even if the device never returns.
+        // A mute made while the user was still active (a silent-only or lock rule) waits for the next input.
+        if !s.screenLocked {
+            let lastInput = s.now.addingTimeInterval(-s.userIdleSeconds)
+            for (address, at) in mutedAt where lastInput > at { restore.insert(address) }
+        }
+        for address in restore.sorted() {
+            mutedAt[address] = nil
+            actions.append(.restoreMute(address: address, name: names[address] ?? address))
         }
 
         let lockedOrClosed = s.screenLocked || s.lidClosed
@@ -223,8 +284,21 @@ public struct RuleEngine: Sendable {
             let alreadyFiring = firingEpisode.contains(d.address)
             firingEpisode.insert(d.address)
             if !rule.disconnect && alreadyFiring { continue }
-            // Disconnect retries after the cooldown if the device is somehow still connected.
-            if let last = lastFiredAt[d.address], s.now.timeIntervalSince(last) < cooldown { continue }
+            if gaveUpOn.contains(d.address) { continue }
+            // Still connected after an earlier attempt: retry with a doubling wait.
+            let isRetry = lastFiredAt[d.address] != nil
+            if let last = lastFiredAt[d.address] {
+                let waited = s.now.timeIntervalSince(last)
+                if waited < retryDelay(d.address) { continue }
+                if rule.disconnect { failedAttempts[d.address, default: 0] += 1 }
+            }
+            // A fresh connection after earlier drops: the device came back by itself (or was turned on while the
+            // user is still away). After a few rounds, stop instead of fighting it all night.
+            if rule.disconnect && !isRetry && dropsWhileAway[d.address, default: 0] >= maxDropsWhileAway {
+                gaveUpOn.insert(d.address)
+                actions.append(.gaveUp(address: d.address, name: d.name, drops: dropsWhileAway[d.address, default: 0]))
+                continue
+            }
             let reason = eval.reasons.joined(separator: ", ")
             lastFiredAt[d.address] = s.now
             if rule.disconnect, let missing = RuleEngine.wouldStrand(d, signals: s, devices: devices, dropping: dropping) {
@@ -238,11 +312,13 @@ public struct RuleEngine: Sendable {
             }
             if rule.disconnect {
                 dropping.insert(d.address)
+                if !isRetry { dropsWhileAway[d.address, default: 0] += 1 }
                 droppedAt[d.address] = s.now
-                if rule.muteOutput { mutedFor.insert(d.address) }
+                if rule.muteOutput { mutedAt[d.address] = s.now }
                 actions.append(.disconnect(address: d.address, name: d.name, muteOutput: rule.muteOutput, reason: reason))
                 if rule.reconnectOnUnlock && lockedOrClosed { awaitingReconnect.insert(d.address) }
             } else {
+                mutedAt[d.address] = s.now
                 actions.append(.mute(address: d.address, name: d.name, reason: reason))
             }
         }
