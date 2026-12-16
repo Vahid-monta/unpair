@@ -37,9 +37,11 @@ Triggers can be combined freely (all of them or any of them):
 - Screen locked
 - Only within a time window, for example 22:00 to 07:00
 
-Input devices never get the idle trigger, because you would have no way to wake the Mac once your keyboard and mouse are gone.
+Input devices never get the idle trigger, because you would have no way to wake the Mac once your keyboard and mouse are gone. For the same reason Unpair never disconnects the last keyboard or pointing device you could unlock the Mac with: when no built-in (not shut away in clamshell mode) or USB keyboard or pointer is available and no other Bluetooth one stays connected, the rule waits and the Activity log says so.
 
-Actions: disconnect, optionally mute the Mac output (off by default; the previous mute state comes back when the device reconnects), reconnect on unlock (lid and lock rules).
+The lid trigger counts only when closing the lid sends the Mac to sleep. In clamshell mode (lid shut, external display, Bluetooth keyboard and mouse) the lid is ignored, otherwise it would drop the very devices you are using.
+
+Actions: disconnect, optionally mute the Mac output (off by default; the previous mute state comes back as soon as you are back at the Mac or the device reconnects, also after a restart of Unpair, and the menu offers an Unmute button meanwhile), reconnect on unlock (lid and lock rules).
 
 If a device you turned on yourself reconnects, Unpair leaves it alone for 10 minutes before its rule can apply again, so a manual power-on always wins.
 
@@ -56,7 +58,7 @@ Bluetooth Low Energy only devices are listed but greyed out: disconnecting them 
 
 ## Install
 
-Requires macOS 13 or newer, Apple silicon or Intel.
+Requires macOS 13 or newer, Apple silicon or Intel (the release zip is a universal app).
 
 ### Homebrew (recommended)
 
@@ -78,7 +80,7 @@ make test       # rule engine tests
 make install    # builds build/Unpair.app, copies it to ~/Applications, opens it
 ```
 
-`make app` only builds `build/Unpair.app`, `make zip` also makes a release zip, `make uninstall` removes the app.
+`make app` only builds `build/Unpair.app` (universal; `ARCHS= make app` builds for this Mac only), `make zip` also makes a release zip, `make uninstall` removes the app.
 
 ### Download
 
@@ -94,7 +96,7 @@ make install    # builds build/Unpair.app, copies it to ~/Applications, opens it
 
 Because builds are ad-hoc signed, macOS may not recognise an updated build as the same app. After an update it can ask for Bluetooth access again and you may have to switch launch at login off and on.
 
-`unpair --status` (Homebrew) or `Unpair.app/Contents/MacOS/Unpair --status` prints what Unpair sees: idle time, audio, lid, lock and every paired device. Decisions are logged to the unified log:
+`unpair --version` prints the version. `unpair --status` (Homebrew) or `Unpair.app/Contents/MacOS/Unpair --status` prints what Unpair sees: idle time, audio, lid, lock and every paired device. Decisions are logged to the unified log:
 
 ```sh
 log show --last 1h --predicate 'subsystem == "io.github.vahid-almasi.unpair"'
@@ -102,12 +104,13 @@ log show --last 1h --predicate 'subsystem == "io.github.vahid-almasi.unpair"'
 
 ## How it works
 
-Every 30 seconds, and right away when the screen locks or unlocks or a device connects, Unpair reads a few cheap system values:
+Every 30 seconds, and right away when the screen locks or unlocks, the display sleeps or wakes, the Mac is about to sleep or wakes, or a device connects or disconnects, Unpair reads a few cheap system values:
 
 - **Idle time**: `CGEventSource.secondsSinceLastEventType` for any input in the login session (no Input Monitoring permission), with `HIDIdleTime` from `IOHIDSystem` as a fallback.
 - **Audio on the device**: `kAudioDevicePropertyDeviceIsRunningSomewhere` on the headphones' own CoreAudio device, matched by the Bluetooth address in its UID. "No audio" only counts once the device has been silent for the whole window. On macOS 14.2 and newer Unpair asks CoreAudio which apps have output running on the device (`kAudioHardwarePropertyProcessObjectList`) and shows them in Settings and `unpair --status`. Browsers, call apps and audio utilities often keep a silent stream open; click **Ignore** next to such an app and it no longer counts as playing for that device. Silence is counted from the later of the last audio and the moment the device connected, so a device you just turned on gets a fresh window.
 - **Lid**: `AppleClamshellState` on `IOPMrootDomain`. Macs without that property have no lid, and the lid trigger is hidden.
 - **Screen lock**: the `com.apple.screenIsLocked` and `com.apple.screenIsUnlocked` notifications, plus the login session state read at launch.
+- **Sleep and user switching**: after wake every silence window starts again, and while another user has the screen (fast user switching) Unpair does nothing, so it never drops headphones someone else is wearing.
 - **Devices**: `IOBluetoothDevice.pairedDevices()`, classified by their Bluetooth Class of Device, and `IOBluetoothDevice.register(forConnectNotifications:)` for reconnects.
 
 The rule engine (`Sources/UnpairCore`) is plain Swift with no system calls and is fully unit tested; the app injects these values and carries out the actions it returns. Disconnecting calls `IOBluetoothDevice.closeConnection()`, then polls `isConnected()` for about five seconds and retries once, because the call returns before the link is really gone.
@@ -121,7 +124,7 @@ The rule engine (`Sources/UnpairCore`) is plain Swift with no system calls and i
 
 ## Uninstall
 
-Quit Unpair from its menu, switch off launch at login first if you enabled it, then `make uninstall` or delete `~/Applications/Unpair.app` (and `brew uninstall unpair` if you used Homebrew). Remove `~/Library/Application Support/Unpair/` to delete settings.
+Quit Unpair from its menu and switch off launch at login (`unpair --unregister-login-item` with Homebrew, or the switch in Settings). Then run `make uninstall`, which also does that step, or delete `~/Applications/Unpair.app` (and run `brew uninstall unpair` if you used Homebrew). Remove `~/Library/Application Support/Unpair/` to delete settings.
 
 ## Development
 

@@ -9,6 +9,8 @@ import UnpairCore
 /// Only what the menu bar icon needs, so the status item is not re-rendered on every check.
 final class MenuBarIconState: ObservableObject {
     @Published var paused = false
+    /// Bluetooth access is missing: nothing works until the user acts.
+    @Published var needsSetup = true
 }
 
 enum BluetoothAccess: Equatable {
@@ -36,26 +38,47 @@ final class AppModel: ObservableObject {
     @Published private(set) var audioHolders: [String: [AudioDevices.Holder]] = [:]
     /// Connected audio devices Unpair could not match to a CoreAudio output.
     @Published private(set) var unmatchedAudio: Set<String> = []
-    @Published private(set) var bluetoothAccess: BluetoothAccess = .notDetermined
+    @Published private(set) var bluetoothAccess: BluetoothAccess = .notDetermined {
+        didSet { icon.needsSetup = bluetoothAccess != .allowed }
+    }
+    /// Popover: the collapsed group of devices that are neither managed nor connected is open.
+    @Published var showOtherDevices = false
     @Published private(set) var loginItemStatus: SMAppService.Status = .notRegistered
     @Published var launchAtLoginError: String?
+    /// Unpair muted the Mac and has not put it back yet; the popover offers to unmute.
+    @Published private(set) var mutedByUnpair = false
     let hasLid: Bool
 
     let store: ConfigStore
     private let bluetooth = BluetoothService()
     private let signals = SignalProvider()
-    private let muter = OutputMuter()
+    private let muter: OutputMuter
     private var engine = RuleEngine()
     private var timer: Timer?
     private var observers: [NSObjectProtocol] = []
     private var pendingTick = false
+    /// The actions of each check run one batch after the other, never interleaved: a disconnect waits
+    /// up to 10 s and the mute 2 s, and lock, timer and connect events can start checks meanwhile.
+    private var performing: Task<Void, Never>?
+    /// False while another user has the console (fast user switching): this session must not act on
+    /// devices the other user may be using, and its idle time says nothing about them.
+    private var sessionActive = true
+
+    /// Set when config.json could not be fully read at launch; reported once `start()` runs.
+    private let configProblem: ConfigLoadProblem?
 
     init(store: ConfigStore = ConfigStore(directory: ConfigStore.defaultDirectory)) {
         self.store = store
-        self.config = store.loadConfig()
+        self.muter = OutputMuter(stateURL: store.directory.appendingPathComponent("mute-state.json"))
+        let loaded = store.loadConfigReportingProblems()
+        self.config = loaded.config
+        self.configProblem = loaded.problem
         self.activity = store.loadActivity()
         self.hasLid = signals.hasLid()
         icon.paused = config.isPaused(at: Date())
+        // A mute left over from an earlier run is restored like any other once the user is back.
+        engine.adoptMuted(muter.holders, at: Date())
+        mutedByUnpair = !muter.holders.isEmpty
         refreshLoginItem()
     }
 
@@ -77,6 +100,8 @@ final class AppModel: ObservableObject {
                 self?.tick()
             }
         })
+        if hasLid { signals.observeLid { [weak self] in MainActor.assumeIsolated { self?.tick() } } }
+        observeWorkspace()
         scheduleTimer()
         switch CBManager.authorization {
         case .allowedAlways: bluetoothAllowed()
@@ -85,6 +110,46 @@ final class AppModel: ObservableObject {
         }
         log.notice("Unpair started, bluetooth access \(String(describing: self.bluetoothAccess), privacy: .public)")
         addEvent(.info, "Unpair started, watching \(managedCount) device(s)")
+        if let until = config.pausedUntil { scheduleResumeCheck(at: until) }
+        for md in config.devices.values { if let until = md.pausedUntil { scheduleResumeCheck(at: until) } }
+        if let problem = configProblem {
+            addEvent(problem.isLossy ? .error : .info, problem.message)
+            // Rewrite the file in the current format so the same problem is not backed up on every launch,
+            // but only once the original is safe in a backup.
+            if problem.backup != nil { save() }
+        }
+    }
+
+    private func observeWorkspace() {
+        let wnc = NSWorkspace.shared.notificationCenter
+        func on(_ name: Notification.Name, _ body: @escaping @MainActor (AppModel) -> Void) {
+            observers.append(wnc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { if let self { body(self) } }
+            })
+        }
+        on(NSWorkspace.willSleepNotification) { model in
+            log.notice("will sleep")
+            model.tick() // last chance for rules that hold right now
+        }
+        on(NSWorkspace.didWakeNotification) { model in
+            log.notice("did wake")
+            model.engine.resumeAfterGap(at: Date())
+            model.tick()
+        }
+        on(NSWorkspace.sessionDidResignActiveNotification) { model in
+            log.notice("session inactive, rules suspended")
+            model.sessionActive = false
+            model.addEvent(.info, "Another user is active, rules suspended")
+        }
+        on(NSWorkspace.sessionDidBecomeActiveNotification) { model in
+            log.notice("session active")
+            model.sessionActive = true
+            model.engine.resumeAfterGap(at: Date())
+            model.addEvent(.info, "Back in this session, rules active")
+            model.tick()
+        }
+        on(NSWorkspace.screensDidSleepNotification) { model in model.tick() }
+        on(NSWorkspace.screensDidWakeNotification) { model in model.tick() }
     }
 
     /// The first IOBluetooth call asks for permission and blocks until the user answers,
@@ -142,6 +207,9 @@ final class AppModel: ObservableObject {
 
     var managedCount: Int { config.devices.values.filter(\.managed).count }
 
+    /// Managed devices that are still paired; the popover counts these, not stale config entries.
+    var pairedManagedCount: Int { devices.filter { isManaged($0) }.count }
+
     var isPaused: Bool { config.isPaused(at: Date()) }
 
     // MARK: Check loop
@@ -166,45 +234,69 @@ final class AppModel: ObservableObject {
             addEvent(.info, "Pause ended")
             save()
         }
+        for (address, md) in config.devices {
+            if let until = md.pausedUntil, until <= Date() {
+                config.devices[address]?.pausedUntil = nil
+                addEvent(.info, "Rules apply to \(md.name) again")
+                save()
+            }
+        }
         let ignored = config.devices.mapValues { Set($0.rule.ignoredAudioApps) }
         let s = signals.current(devices: devices, ignoredApps: ignored)
         if audioHolders != signals.audioHolders { audioHolders = signals.audioHolders }
         if unmatchedAudio != signals.unmatchedAudio { unmatchedAudio = signals.unmatchedAudio }
         lastSignals = s
         lastCheck = s.now
-        guard bluetoothAccess == .allowed else { return }
+        guard bluetoothAccess == .allowed, sessionActive else { return }
         let actions = engine.tick(signals: s, devices: devices, config: config)
+        guard !actions.isEmpty else { return }
         for a in actions { log.notice("action: \(String(describing: a), privacy: .public)") }
-        Task { await perform(actions) }
+        let previous = performing
+        performing = Task {
+            await previous?.value
+            await perform(actions)
+        }
     }
 
     private func perform(_ actions: [EngineAction]) async {
         for action in actions {
             switch action {
             case let .disconnect(address, name, mute, reason):
-                if mute { muter.mute() }
+                if mute { muter.mute(for: address) }
                 let ok = await bluetooth.disconnect(address)
                 addEvent(ok ? .disconnect : .error,
                          ok ? "Disconnected \(name) (\(reason))" : "Could not disconnect \(name) (\(reason))")
                 if mute {
                     // Output falls back to the Mac speakers once the device is gone; mute those too.
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
-                    muter.mute()
+                    muter.mute(for: address)
                 }
-            case let .mute(_, name, reason):
-                muter.mute()
+            case let .mute(address, name, reason):
+                muter.mute(for: address)
                 addEvent(.mute, "Muted output for \(name) (\(reason))")
-            case let .restoreMute(_, name):
-                if muter.hasSavedState {
-                    muter.restore()
-                    addEvent(.mute, "Restored mute state, \(name) is back")
+            case let .restoreMute(address, name):
+                if muter.restore(for: address) {
+                    addEvent(.mute, "Restored mute state for \(name)")
                 }
+            case let .keptForSafety(_, name, reason):
+                addEvent(.info, "Kept \(name) connected (\(reason))")
+            case let .gaveUp(_, name, drops):
+                addEvent(.info, "\(name) keeps reconnecting (\(drops) drops), leaving it alone until you are back")
             case let .reconnect(address, name, reason):
-                let ok = bluetooth.reconnect(address)
+                let ok = await bluetooth.reconnect(address)
                 addEvent(ok ? .reconnect : .error, ok ? "Reconnected \(name) (\(reason))" : "Could not reconnect \(name)")
             }
         }
+        mutedByUnpair = !muter.holders.isEmpty
         if !actions.isEmpty { refreshDevices() }
+    }
+
+    /// Undo every mute Unpair made, now.
+    func unmute() {
+        muter.restoreAll()
+        engine.forgetMuted()
+        mutedByUnpair = false
+        addEvent(.mute, "Unmuted (manual)")
     }
 
     // MARK: Manual actions
@@ -218,15 +310,56 @@ final class AppModel: ObservableObject {
     }
 
     func pause(for interval: TimeInterval) {
-        config.pausedUntil = Date().addingTimeInterval(interval)
-        addEvent(.info, "Paused until \(Self.timeFormatter.string(from: config.pausedUntil!))")
+        pause(until: Date().addingTimeInterval(interval))
+    }
+
+    func pause(until date: Date) {
+        config.pausedUntil = date
+        addEvent(.info, "Paused \(Self.untilText(date))")
         save()
+        scheduleResumeCheck(at: date)
     }
 
     func resume() {
         config.pausedUntil = nil
         addEvent(.info, "Resumed")
         save()
+    }
+
+    func pause(_ d: DeviceSnapshot, until date: Date?) {
+        var md = managedDevice(for: d)
+        md.pausedUntil = date
+        config.devices[d.address] = md
+        addEvent(.info, date.map { "Leaving \(d.name) alone \(Self.untilText($0))" } ?? "Rules apply to \(d.name) again")
+        save()
+        if let date { scheduleResumeCheck(at: date) }
+    }
+
+    func pausedUntil(_ d: DeviceSnapshot) -> Date? {
+        guard let until = config.devices[d.address]?.pausedUntil, until > Date() else { return nil }
+        return until
+    }
+
+    /// "until 08:00", "until Tue 08:00" or "until you resume".
+    static func untilText(_ date: Date) -> String {
+        if date >= AppConfig.indefinitely { return "until you resume" }
+        if Calendar.current.isDateInToday(date) { return "until \(timeFormatter.string(from: date))" }
+        return "until \(dayTimeFormatter.string(from: date))"
+    }
+
+    static let dayTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.setLocalizedDateFormatFromTemplate("EEE jj:mm")
+        return f
+    }()
+
+    /// Run a check right when a pause ends, so the icon and the rules do not wait for the next timer tick.
+    private func scheduleResumeCheck(at date: Date) {
+        let delay = date.timeIntervalSinceNow
+        guard delay > 0, delay < 7 * 86_400 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay + 1) { [weak self] in
+            MainActor.assumeIsolated { self?.tick() }
+        }
     }
 
     // MARK: Config editing
@@ -242,7 +375,8 @@ final class AppModel: ObservableObject {
         var md = managedDevice(for: d)
         md.managed = managed
         config.devices[d.address] = md
-        addEvent(.info, managed ? "Managing \(d.name)" : "Stopped managing \(d.name)")
+        // Say what will happen, so switching a device on is never a silent surprise.
+        addEvent(.info, managed ? "Managing \(d.name): \(md.rule.summary(for: d.kind, hasLid: hasLid))" : "Stopped managing \(d.name)")
         save()
     }
 
@@ -267,6 +401,11 @@ final class AppModel: ObservableObject {
     }
 
     private func save() {
+        // The original config could not be backed up: keep it rather than overwrite it with defaults.
+        if let problem = configProblem, problem.backup == nil {
+            addEvent(.error, "Settings not saved: the unreadable settings file is kept as is")
+            return
+        }
         do { try store.save(config) } catch { addEvent(.error, "Could not save settings: \(error.localizedDescription)") }
     }
 

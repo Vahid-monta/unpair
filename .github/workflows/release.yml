@@ -18,6 +18,11 @@ jobs:
         run: swift test
       - name: Build app and zip
         run: VERSION="${GITHUB_REF_NAME#v}" scripts/build-app.sh
+      - name: Check the zipped app
+        run: |
+          mkdir -p check && ditto -x -k build/Unpair-*.zip check
+          codesign --verify --strict check/Unpair.app
+          lipo check/Unpair.app/Contents/MacOS/Unpair -verify_arch arm64 x86_64
       - name: Source tarball checksum for the Homebrew formula
         id: tarball
         run: |

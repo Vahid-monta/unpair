@@ -29,7 +29,8 @@ install: app
 	open "$(DEST)/Unpair.app"
 
 uninstall:
-	@if pgrep -xq Unpair; then pkill -x Unpair || true; fi
+	@if [ -x "$(DEST)/Unpair.app/Contents/MacOS/Unpair" ]; then "$(DEST)/Unpair.app/Contents/MacOS/Unpair" --unregister-login-item || true; fi
+	@if pgrep -xq Unpair; then osascript -e 'quit app "Unpair"' >/dev/null 2>&1 || pkill -x Unpair || true; fi
 	rm -rf "$(DEST)/Unpair.app"
 	@echo "Removed $(DEST)/Unpair.app. Settings remain in ~/Library/Application Support/Unpair."
 

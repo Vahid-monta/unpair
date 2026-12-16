@@ -1,12 +1,31 @@
 import AppKit
+import ServiceManagement
 import SwiftUI
 import UnpairCore
 
-/// Entry point: `--status` prints what Unpair sees and exits; otherwise the menu bar app starts.
+/// Entry point. Command line flags print or change something and exit; otherwise the menu bar app starts.
+/// `--status` prints what Unpair sees, `--version` the version, and `--unregister-login-item` removes
+/// the launch at login entry (run it before uninstalling).
 @main
 enum Main {
     static func main() {
-        if CommandLine.arguments.contains("--status") {
+        let args = CommandLine.arguments
+        if args.contains("--version") {
+            let info = Bundle.main.infoDictionary
+            print("Unpair \(info?["CFBundleShortVersionString"] as? String ?? "dev") (\(info?["CFBundleVersion"] as? String ?? "0"))")
+            exit(0)
+        }
+        if args.contains("--unregister-login-item") {
+            do {
+                try SMAppService.mainApp.unregister()
+                print("Launch at login is off")
+            } catch {
+                // Not registered is the common case and fine.
+                print("Launch at login was not on (\(error.localizedDescription))")
+            }
+            exit(0)
+        }
+        if args.contains("--status") {
             MainActor.assumeIsolated { printStatus() }
             exit(0)
         }
@@ -31,8 +50,8 @@ struct MenuBarLabel: View {
     @ObservedObject var state: MenuBarIconState
 
     var body: some View {
-        Image(systemName: state.paused ? "pause.circle" : "headphones")
-            .accessibilityLabel(state.paused ? "Unpair (paused)" : "Unpair")
+        Image(systemName: state.needsSetup ? "exclamationmark.circle" : state.paused ? "pause.circle" : "headphones")
+            .accessibilityLabel(state.needsSetup ? "Unpair (needs Bluetooth access)" : state.paused ? "Unpair (paused)" : "Unpair")
     }
 }
 
@@ -59,9 +78,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     /// Snapshot mode: wait while the Bluetooth permission prompt is open (at most until `deadline`).
-    private func waitForAccess(deadline: Date, then: @escaping () -> Void) {
+    private func waitForAccess(deadline: Date, then: @escaping @MainActor () -> Void) {
         if model.bluetoothAccess != .requesting || Date() > deadline {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: then)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { MainActor.assumeIsolated { then() } }
             return
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.waitForAccess(deadline: deadline, then: then) }
@@ -105,6 +124,7 @@ func printStatus() {
     let s = provider.current(devices: devices)
     let config = ConfigStore(directory: ConfigStore.defaultDirectory).loadConfig()
     print("Signals: idle=\(Int(s.userIdleSeconds))s fallbackAudio=\(s.audioPlaying) lidClosed=\(s.lidClosed) hasLid=\(provider.hasLid()) screenLocked=\(s.screenLocked) minuteOfDay=\(s.minuteOfDay)")
+    print("Non-Bluetooth input: keyboard=\(s.otherKeyboardAvailable) pointer=\(s.otherPointerAvailable)")
     print("Paired devices (\(devices.count)):")
     for d in devices {
         let managed = config.device(d.address)?.managed == true ? "managed" : "-"
