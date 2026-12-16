@@ -21,6 +21,7 @@ final class SignalProvider {
                 perDevice[d.address] = AudioDevices.isRunningSomewhere(id)
             }
         }
+        let input = Self.nonBluetoothInput(builtInUsable: !inClamshellMode())
         return SystemSignals(
             now: now,
             userIdleSeconds: userIdleSeconds(),
@@ -28,7 +29,9 @@ final class SignalProvider {
             deviceAudioRunning: perDevice,
             lidClosed: lidClosed(),
             screenLocked: screenLocked(),
-            minuteOfDay: (comps.hour ?? 0) * 60 + (comps.minute ?? 0)
+            minuteOfDay: (comps.hour ?? 0) * 60 + (comps.minute ?? 0),
+            otherKeyboardAvailable: input.keyboard,
+            otherPointerAvailable: input.pointer
         )
     }
 
@@ -69,18 +72,80 @@ final class SignalProvider {
 
     // MARK: Lid and lock
 
-    private func clamshellState() -> Bool? {
+    private func rootDomainBool(_ key: String) -> Bool? {
         let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
         guard service != 0 else { return nil }
         defer { IOObjectRelease(service) }
-        return IORegistryEntryCreateCFProperty(service, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)?
+        return IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?
             .takeRetainedValue() as? Bool
     }
+
+    private func clamshellState() -> Bool? { rootDomainBool("AppleClamshellState") }
 
     /// Desktops (Mac mini, Studio, Pro, iMac) have no AppleClamshellState; the lid trigger is hidden there.
     func hasLid() -> Bool { clamshellState() != nil }
 
-    func lidClosed() -> Bool { clamshellState() ?? false }
+    /// The lid is closed and the Mac is going to sleep because of it. In clamshell mode (an external
+    /// display keeps the Mac awake) AppleClamshellCausesSleep is false: the lid is shut but the user is
+    /// working, often with the very keyboard and mouse a lid rule would drop, so that does not count.
+    func lidClosed() -> Bool {
+        guard clamshellState() == true else { return false }
+        return rootDomainBool("AppleClamshellCausesSleep") ?? true
+    }
+
+    /// Lid shut while an external display keeps the Mac awake: the built-in keyboard and trackpad are
+    /// out of reach. A shut lid that sleeps the Mac does not count, opening it brings them back.
+    func inClamshellMode() -> Bool {
+        clamshellState() == true && rootDomainBool("AppleClamshellCausesSleep") == false
+    }
+
+    /// Usable keyboard and pointer that are not Bluetooth: built-in ones (unless in clamshell mode), or
+    /// wired (USB) ones. Read from the IORegistry, which needs no Input Monitoring permission.
+    static func nonBluetoothInput(builtInUsable: Bool) -> (keyboard: Bool, pointer: Bool) {
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOHIDDevice"), &iterator) == KERN_SUCCESS
+        else { return (true, true) } // cannot tell: do not block rules
+        defer { IOObjectRelease(iterator) }
+        func value(_ s: io_object_t, _ key: String) -> Any? {
+            IORegistryEntryCreateCFProperty(s, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+        }
+        var keyboard = false
+        var pointer = false
+        while case let service = IOIteratorNext(iterator), service != 0 {
+            defer { IOObjectRelease(service) }
+            guard (value(service, "PrimaryUsagePage") as? Int) == 1,
+                  let usage = value(service, "PrimaryUsage") as? Int, usage == 2 || usage == 6 else { continue }
+            let builtIn = (value(service, "Built-In") as? Bool) ?? false
+            let transport = (value(service, "Transport") as? String) ?? ""
+            // Only built-in (reachable) or USB count; Bluetooth and virtual devices do not.
+            guard builtIn ? builtInUsable : transport == "USB" else { continue }
+            if usage == 6 { keyboard = true } else { pointer = true }
+        }
+        return (keyboard, pointer)
+    }
+
+    // MARK: Lid notifications
+
+    private var lidNotifyPort: IONotificationPortRef?
+    private var lidNotification: io_object_t = 0
+    private var onLidChange: (() -> Void)?
+
+    /// Calls `handler` on the main queue when the lid opens or closes, so a lid rule can act before sleep.
+    func observeLid(_ handler: @escaping () -> Void) {
+        onLidChange = handler
+        guard lidNotifyPort == nil else { return } // already registered: only the handler changes
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard service != 0, let port = IONotificationPortCreate(kIOMainPortDefault) else { return }
+        defer { IOObjectRelease(service) }
+        IONotificationPortSetDispatchQueue(port, .main)
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        let status = IOServiceAddInterestNotification(port, service, kIOGeneralInterest, { context, _, messageType, _ in
+            // kIOPMMessageClamshellStateChange = iokit_family_msg(sub_iokit_powermanagement, 0x100)
+            guard messageType == 0xE003_4100, let context else { return }
+            Unmanaged<SignalProvider>.fromOpaque(context).takeUnretainedValue().onLidChange?()
+        }, context, &lidNotification)
+        if status == KERN_SUCCESS { lidNotifyPort = port } else { IONotificationPortDestroy(port) }
+    }
 
     func screenLocked() -> Bool {
         if let notified = notifiedLocked { return notified }

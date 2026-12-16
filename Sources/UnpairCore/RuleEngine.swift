@@ -14,9 +14,14 @@ public struct SystemSignals: Equatable, Sendable {
     public var screenLocked: Bool
     /// Local minute of the day (0...1439), used for time windows.
     public var minuteOfDay: Int
+    /// A usable keyboard that is not Bluetooth: built in (unless the lid is shut in clamshell mode), or wired.
+    public var otherKeyboardAvailable: Bool
+    /// A usable pointing device that is not Bluetooth: built-in trackpad (unless in clamshell mode), or wired.
+    public var otherPointerAvailable: Bool
 
     public init(now: Date, userIdleSeconds: TimeInterval, audioPlaying: Bool, deviceAudioRunning: [String: Bool] = [:],
-                lidClosed: Bool, screenLocked: Bool, minuteOfDay: Int) {
+                lidClosed: Bool, screenLocked: Bool, minuteOfDay: Int,
+                otherKeyboardAvailable: Bool = true, otherPointerAvailable: Bool = true) {
         self.now = now
         self.userIdleSeconds = userIdleSeconds
         self.audioPlaying = audioPlaying
@@ -24,6 +29,8 @@ public struct SystemSignals: Equatable, Sendable {
         self.lidClosed = lidClosed
         self.screenLocked = screenLocked
         self.minuteOfDay = minuteOfDay
+        self.otherKeyboardAvailable = otherKeyboardAvailable
+        self.otherPointerAvailable = otherPointerAvailable
     }
 
     /// Audio state for one device: its own output if known, else the fallback.
@@ -40,14 +47,18 @@ public struct DeviceSnapshot: Equatable, Sendable, Identifiable {
     public var isConnected: Bool
     /// Bluetooth Low Energy only devices are shown but never acted on.
     public var isLowEnergyOnly: Bool
+    /// For input devices: keyboard, pointer or both, when the Class of Device says so.
+    public var inputRole: InputRole?
     public var id: String { address }
 
-    public init(address: String, name: String, kind: DeviceKind, isConnected: Bool, isLowEnergyOnly: Bool = false) {
+    public init(address: String, name: String, kind: DeviceKind, isConnected: Bool, isLowEnergyOnly: Bool = false,
+                inputRole: InputRole? = nil) {
         self.address = normalizeAddress(address)
         self.name = name
         self.kind = kind
         self.isConnected = isConnected
         self.isLowEnergyOnly = isLowEnergyOnly
+        self.inputRole = inputRole
     }
 }
 
@@ -61,6 +72,8 @@ public enum EngineAction: Equatable, Sendable {
     /// put the previous mute state back.
     case restoreMute(address: String, name: String)
     case reconnect(address: String, name: String, reason: String)
+    /// The rule fired, but this is the last keyboard or pointer the user could unlock the Mac with.
+    case keptForSafety(address: String, name: String, reason: String)
     /// The device keeps coming back while the user is away; Unpair leaves it alone until they return.
     case gaveUp(address: String, name: String, drops: Int)
 }
@@ -98,6 +111,8 @@ public struct RuleEngine: Sendable {
     public private(set) var awaitingReconnect: Set<String> = []
     /// Devices whose rule currently holds; mute-only rules act once per episode.
     public private(set) var firingEpisode: Set<String> = []
+    /// Input devices kept connected for safety in the current episode (reported once).
+    public private(set) var keptForSafety: Set<String> = []
     /// Disconnects of each device since the user was last active.
     public private(set) var dropsWhileAway: [String: Int] = [:]
     /// Devices Unpair gave up on until the user is active again.
@@ -141,6 +156,19 @@ public struct RuleEngine: Sendable {
         let a = normalizeAddress(address)
         guard let dropped = droppedAt[a], let since = connectedSince[a], since > dropped else { return false }
         return now.timeIntervalSince(since) < reconnectGrace
+    }
+
+    /// Returns "keyboard" or "pointing device" when disconnecting `device` would leave the Mac without one:
+    /// nothing built in or wired is usable, and no other connected Bluetooth device (that is not being
+    /// dropped in the same check) provides it. Nil when it is safe.
+    public static func wouldStrand(_ device: DeviceSnapshot, signals s: SystemSignals, devices: [DeviceSnapshot],
+                                   dropping: Set<String>) -> String? {
+        guard device.kind == .input, let role = device.inputRole else { return nil }
+        let others = devices.filter { $0.address != device.address && $0.isConnected && !dropping.contains($0.address) }
+            .compactMap(\.inputRole)
+        if role.isKeyboard && !s.otherKeyboardAvailable && !others.contains(where: \.isKeyboard) { return "keyboard" }
+        if role.isPointer && !s.otherPointerAvailable && !others.contains(where: \.isPointer) { return "pointing device" }
+        return nil
     }
 
     /// Wait before retrying a disconnect that left the device connected.
@@ -203,6 +231,7 @@ public struct RuleEngine: Sendable {
             lastFiredAt[address] = nil
             lastAudioAt[address] = nil
             firingEpisode.remove(address)
+            keptForSafety.remove(address)
             failedAttempts[address] = nil
         }
         // The user is at the Mac: every device gets a fresh start.
@@ -237,6 +266,7 @@ public struct RuleEngine: Sendable {
 
         if config.isPaused(at: s.now) { return actions }
 
+        var dropping = Set<String>()
         for d in devices where d.isConnected && !d.isLowEnergyOnly {
             guard let md = config.device(d.address), md.managed else { continue }
             let rule = md.rule.sanitized(for: d.kind)
@@ -246,6 +276,7 @@ public struct RuleEngine: Sendable {
                                            audioRunning: s.audioRunning(for: d.address))
             guard eval.fires else {
                 firingEpisode.remove(d.address)
+                keptForSafety.remove(d.address)
                 continue
             }
             // Manual power-on wins: leave a device we dropped alone for a while after it comes back.
@@ -270,7 +301,17 @@ public struct RuleEngine: Sendable {
             }
             let reason = eval.reasons.joined(separator: ", ")
             lastFiredAt[d.address] = s.now
+            if rule.disconnect, let missing = RuleEngine.wouldStrand(d, signals: s, devices: devices, dropping: dropping) {
+                // Never take away the last keyboard or pointer: the user needs one to unlock the Mac.
+                lastFiredAt[d.address] = nil
+                if keptForSafety.insert(d.address).inserted {
+                    actions.append(.keptForSafety(address: d.address, name: d.name,
+                                                  reason: "no other \(missing) to unlock the Mac with"))
+                }
+                continue
+            }
             if rule.disconnect {
+                dropping.insert(d.address)
                 if !isRetry { dropsWhileAway[d.address, default: 0] += 1 }
                 droppedAt[d.address] = s.now
                 if rule.muteOutput { mutedAt[d.address] = s.now }

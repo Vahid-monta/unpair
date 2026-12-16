@@ -37,7 +37,9 @@ Triggers can be combined freely (all of them or any of them):
 - Screen locked
 - Only within a time window, for example 22:00 to 07:00
 
-Input devices never get the idle trigger, because you would have no way to wake the Mac once your keyboard and mouse are gone.
+Input devices never get the idle trigger, because you would have no way to wake the Mac once your keyboard and mouse are gone. For the same reason Unpair never disconnects the last keyboard or pointing device you could unlock the Mac with: when no built-in (not shut away in clamshell mode) or USB keyboard or pointer is available and no other Bluetooth one stays connected, the rule waits and the Activity log says so.
+
+The lid trigger counts only when closing the lid sends the Mac to sleep. In clamshell mode (lid shut, external display, Bluetooth keyboard and mouse) the lid is ignored, otherwise it would drop the very devices you are using.
 
 Actions: disconnect, optionally mute the Mac output (off by default; the previous mute state comes back as soon as you are back at the Mac or the device reconnects, also after a restart of Unpair, and the menu offers an Unmute button meanwhile), reconnect on unlock (lid and lock rules).
 

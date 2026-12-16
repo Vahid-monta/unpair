@@ -22,7 +22,8 @@ final class BluetoothService: NSObject {
                 name: device.nameOrAddress ?? address,
                 kind: DeviceKind.from(classOfDevice: device.classOfDevice),
                 isConnected: device.isConnected(),
-                isLowEnergyOnly: DeviceKind.isLikelyLowEnergyOnly(classOfDevice: device.classOfDevice)
+                isLowEnergyOnly: DeviceKind.isLikelyLowEnergyOnly(classOfDevice: device.classOfDevice),
+                inputRole: InputRole.from(classOfDevice: device.classOfDevice)
             )
         }
         .sorted { lhs, rhs in

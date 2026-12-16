@@ -93,6 +93,7 @@ final class AppModel: ObservableObject {
                 self?.tick()
             }
         })
+        if hasLid { signals.observeLid { [weak self] in MainActor.assumeIsolated { self?.tick() } } }
         observeWorkspace()
         scheduleTimer()
         switch CBManager.authorization {
@@ -253,6 +254,8 @@ final class AppModel: ObservableObject {
                 if muter.restore(for: address) {
                     addEvent(.mute, "Restored mute state for \(name)")
                 }
+            case let .keptForSafety(_, name, reason):
+                addEvent(.info, "Kept \(name) connected (\(reason))")
             case let .gaveUp(_, name, drops):
                 addEvent(.info, "\(name) keeps reconnecting (\(drops) drops), leaving it alone until you are back")
             case let .reconnect(address, name, reason):
