@@ -73,6 +73,7 @@ final class AppModel: ObservableObject {
                 self?.tick()
             }
         })
+        if hasLid { signals.observeLid { [weak self] in MainActor.assumeIsolated { self?.tick() } } }
         scheduleTimer()
         switch CBManager.authorization {
         case .allowedAlways: bluetoothAllowed()
@@ -192,6 +193,8 @@ final class AppModel: ObservableObject {
                     muter.restore()
                     addEvent(.mute, "Restored mute state, \(name) is back")
                 }
+            case let .keptForSafety(_, name, reason):
+                addEvent(.info, "Kept \(name) connected (\(reason))")
             case let .reconnect(address, name, reason):
                 let ok = bluetooth.reconnect(address)
                 addEvent(ok ? .reconnect : .error, ok ? "Reconnected \(name) (\(reason))" : "Could not reconnect \(name)")

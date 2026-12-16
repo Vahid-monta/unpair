@@ -384,6 +384,110 @@ struct EngineTests {
     }
 }
 
+@Suite("Input device safety")
+struct InputSafetyTests {
+    let mouse = "11-22-33-44-55-66"
+
+    func kb(_ connected: Bool = true) -> DeviceSnapshot {
+        DeviceSnapshot(address: keyboard, name: "Keyboard", kind: .input, isConnected: connected, inputRole: .keyboard)
+    }
+
+    func mouseDevice(_ connected: Bool = true) -> DeviceSnapshot {
+        DeviceSnapshot(address: mouse, name: "Mouse", kind: .input, isConnected: connected, inputRole: .pointer)
+    }
+
+    func desktop(at t: TimeInterval, locked: Bool = true, keyboard: Bool = false, pointer: Bool = false) -> SystemSignals {
+        SystemSignals(now: t0.addingTimeInterval(t), userIdleSeconds: 0, audioPlaying: false, lidClosed: false,
+                      screenLocked: locked, minuteOfDay: 720, otherKeyboardAvailable: keyboard, otherPointerAvailable: pointer)
+    }
+
+    var cfg: AppConfig {
+        config(ManagedDevice(address: keyboard, name: "Keyboard", kind: .input, managed: true),
+               ManagedDevice(address: mouse, name: "Mouse", kind: .input, managed: true))
+    }
+
+    @Test func rolesFromClassOfDevice() {
+        #expect(InputRole.from(classOfDevice: 0x002540) == .keyboard)
+        #expect(InputRole.from(classOfDevice: 0x000540) == .keyboard) // Magic Keyboard with Numeric Keypad
+        #expect(InputRole.from(classOfDevice: 0x002580) == .pointer)
+        #expect(InputRole.from(classOfDevice: 0x0025C0) == .both)
+        #expect(InputRole.from(classOfDevice: 0x002508) == nil) // gamepad
+        #expect(InputRole.from(classOfDevice: 0x240404) == nil) // headset
+    }
+
+    @Test func desktopKeepsTheOnlyKeyboardAndMouseOnLock() {
+        var engine = RuleEngine()
+        _ = engine.tick(signals: desktop(at: 0, locked: false), devices: [kb(), mouseDevice()], config: cfg)
+        let a = engine.tick(signals: desktop(at: 30), devices: [kb(), mouseDevice()], config: cfg)
+        #expect(a == [.keptForSafety(address: keyboard, name: "Keyboard", reason: "no other keyboard to unlock the Mac with"),
+                      .keptForSafety(address: mouse, name: "Mouse", reason: "no other pointing device to unlock the Mac with")])
+        // Reported once per episode, never disconnected.
+        #expect(engine.tick(signals: desktop(at: 60), devices: [kb(), mouseDevice()], config: cfg).isEmpty)
+        #expect(engine.tick(signals: desktop(at: 600), devices: [kb(), mouseDevice()], config: cfg).isEmpty)
+    }
+
+    @Test func laptopWithLidOpenDisconnectsAsBefore() {
+        var engine = RuleEngine()
+        _ = engine.tick(signals: desktop(at: 0, locked: false, keyboard: true, pointer: true), devices: [kb(), mouseDevice()], config: cfg)
+        let a = engine.tick(signals: desktop(at: 30, keyboard: true, pointer: true), devices: [kb(), mouseDevice()], config: cfg)
+        #expect(a.count == 2)
+        #expect(a.allSatisfy { if case .disconnect = $0 { return true }; return false })
+    }
+
+    @Test func laptopLidClosedToSleepDisconnects() {
+        // Lid shut and the Mac going to sleep: the built-in keyboard is back once the lid opens.
+        var engine = RuleEngine()
+        let lid = { (t: TimeInterval, closed: Bool) in
+            SystemSignals(now: t0.addingTimeInterval(t), userIdleSeconds: 0, audioPlaying: false, lidClosed: closed,
+                          screenLocked: false, minuteOfDay: 720, otherKeyboardAvailable: true, otherPointerAvailable: true)
+        }
+        _ = engine.tick(signals: lid(0, false), devices: [kb(), mouseDevice()], config: cfg)
+        let a = engine.tick(signals: lid(30, true), devices: [kb(), mouseDevice()], config: cfg)
+        #expect(a.count == 2)
+        #expect(a.allSatisfy { if case .disconnect = $0 { return true }; return false })
+    }
+
+    @Test func secondKeyboardMayGoWhenOneStays() {
+        var engine = RuleEngine()
+        let other = "77-88-99-aa-bb-cc"
+        let kb2 = DeviceSnapshot(address: other, name: "Keyboard 2", kind: .input, isConnected: true, inputRole: .keyboard)
+        let cfg2 = config(ManagedDevice(address: keyboard, name: "Keyboard", kind: .input, managed: true),
+                          ManagedDevice(address: other, name: "Keyboard 2", kind: .input, managed: true))
+        _ = engine.tick(signals: desktop(at: 0, locked: false, pointer: true), devices: [kb(), kb2], config: cfg2)
+        let a = engine.tick(signals: desktop(at: 30, pointer: true), devices: [kb(), kb2], config: cfg2)
+        // Exactly one goes, one stays.
+        #expect(a.filter { if case .disconnect = $0 { return true }; return false }.count == 1)
+        #expect(a.filter { if case .keptForSafety = $0 { return true }; return false }.count == 1)
+    }
+
+    @Test func unmanagedOtherKeyboardStillCountsAsAWayIn() {
+        var engine = RuleEngine()
+        let other = "77-88-99-aa-bb-cc"
+        let spare = DeviceSnapshot(address: other, name: "Spare", kind: .input, isConnected: true, inputRole: .both)
+        _ = engine.tick(signals: desktop(at: 0, locked: false), devices: [kb(), mouseDevice(), spare], config: cfg)
+        let a = engine.tick(signals: desktop(at: 30), devices: [kb(), mouseDevice(), spare], config: cfg)
+        #expect(a.count == 2)
+        #expect(a.allSatisfy { if case .disconnect = $0 { return true }; return false })
+    }
+
+    @Test func gamepadHasNoRoleAndIsNotGuarded() {
+        var engine = RuleEngine()
+        let pad = DeviceSnapshot(address: keyboard, name: "Pad", kind: .input, isConnected: true)
+        let c = config(ManagedDevice(address: keyboard, name: "Pad", kind: .input, managed: true))
+        _ = engine.tick(signals: desktop(at: 0, locked: false), devices: [pad], config: c)
+        #expect(engine.tick(signals: desktop(at: 30), devices: [pad], config: c).count == 1)
+    }
+
+    @Test func keptStateResetsWhenRuleStopsHolding() {
+        var engine = RuleEngine()
+        _ = engine.tick(signals: desktop(at: 0, locked: false), devices: [kb()], config: cfg)
+        #expect(engine.tick(signals: desktop(at: 30), devices: [kb()], config: cfg).count == 1)
+        _ = engine.tick(signals: desktop(at: 60, locked: false), devices: [kb()], config: cfg)
+        // Next lock: reported again.
+        #expect(engine.tick(signals: desktop(at: 90), devices: [kb()], config: cfg).count == 1)
+    }
+}
+
 @Suite("Persistence")
 struct PersistenceTests {
     func tempStore() -> ConfigStore {

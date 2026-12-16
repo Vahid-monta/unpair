@@ -31,6 +31,28 @@ public enum DeviceKind: String, Codable, Sendable, CaseIterable {
     }
 }
 
+/// What an input device provides, from the minor class bits 6...7 of a Peripheral Class of Device.
+/// Used to make sure a Mac is never left without a keyboard or a pointer.
+public enum InputRole: String, Codable, Sendable {
+    case keyboard
+    case pointer
+    /// Keyboard with a built-in pointing device.
+    case both
+
+    public static func from(classOfDevice cod: UInt32) -> InputRole? {
+        guard DeviceKind.from(classOfDevice: cod) == .input else { return nil }
+        switch (cod >> 6) & 0x3 {
+        case 1: return .keyboard
+        case 2: return .pointer
+        case 3: return .both
+        default: return nil // gamepads, remotes, card readers: not needed to unlock the Mac
+        }
+    }
+
+    public var isKeyboard: Bool { self != .pointer }
+    public var isPointer: Bool { self != .keyboard }
+}
+
 /// Normalizes a Bluetooth address to lowercase, dash separated ("38-18-4c-e9-eb-2c").
 public func normalizeAddress(_ address: String) -> String {
     address.lowercased().replacingOccurrences(of: ":", with: "-")
