@@ -81,6 +81,8 @@ final class AppModel: ObservableObject {
         }
         log.notice("Unpair started, bluetooth access \(String(describing: self.bluetoothAccess), privacy: .public)")
         addEvent(.info, "Unpair started, watching \(managedCount) device(s)")
+        if let until = config.pausedUntil { scheduleResumeCheck(at: until) }
+        for md in config.devices.values { if let until = md.pausedUntil { scheduleResumeCheck(at: until) } }
     }
 
     /// The first IOBluetooth call asks for permission and blocks until the user answers,
@@ -162,6 +164,13 @@ final class AppModel: ObservableObject {
             addEvent(.info, "Pause ended")
             save()
         }
+        for (address, md) in config.devices {
+            if let until = md.pausedUntil, until <= Date() {
+                config.devices[address]?.pausedUntil = nil
+                addEvent(.info, "Rules apply to \(md.name) again")
+                save()
+            }
+        }
         let s = signals.current(devices: devices)
         lastSignals = s
         lastCheck = s.now
@@ -211,15 +220,56 @@ final class AppModel: ObservableObject {
     }
 
     func pause(for interval: TimeInterval) {
-        config.pausedUntil = Date().addingTimeInterval(interval)
-        addEvent(.info, "Paused until \(Self.timeFormatter.string(from: config.pausedUntil!))")
+        pause(until: Date().addingTimeInterval(interval))
+    }
+
+    func pause(until date: Date) {
+        config.pausedUntil = date
+        addEvent(.info, "Paused \(Self.untilText(date))")
         save()
+        scheduleResumeCheck(at: date)
     }
 
     func resume() {
         config.pausedUntil = nil
         addEvent(.info, "Resumed")
         save()
+    }
+
+    func pause(_ d: DeviceSnapshot, until date: Date?) {
+        var md = managedDevice(for: d)
+        md.pausedUntil = date
+        config.devices[d.address] = md
+        addEvent(.info, date.map { "Leaving \(d.name) alone \(Self.untilText($0))" } ?? "Rules apply to \(d.name) again")
+        save()
+        if let date { scheduleResumeCheck(at: date) }
+    }
+
+    func pausedUntil(_ d: DeviceSnapshot) -> Date? {
+        guard let until = config.devices[d.address]?.pausedUntil, until > Date() else { return nil }
+        return until
+    }
+
+    /// "until 08:00", "until Tue 08:00" or "until you resume".
+    static func untilText(_ date: Date) -> String {
+        if date >= AppConfig.indefinitely { return "until you resume" }
+        if Calendar.current.isDateInToday(date) { return "until \(timeFormatter.string(from: date))" }
+        return "until \(dayTimeFormatter.string(from: date))"
+    }
+
+    static let dayTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.setLocalizedDateFormatFromTemplate("EEE jj:mm")
+        return f
+    }()
+
+    /// Run a check right when a pause ends, so the icon and the rules do not wait for the next timer tick.
+    private func scheduleResumeCheck(at date: Date) {
+        let delay = date.timeIntervalSinceNow
+        guard delay > 0, delay < 7 * 86_400 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay + 1) { [weak self] in
+            MainActor.assumeIsolated { self?.tick() }
+        }
     }
 
     // MARK: Config editing

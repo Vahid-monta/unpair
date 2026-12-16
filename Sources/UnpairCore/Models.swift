@@ -214,6 +214,8 @@ public struct ManagedDevice: Codable, Equatable, Sendable {
     public var kind: DeviceKind
     public var managed: Bool
     public var rule: DeviceRule
+    /// "Leave this device alone until": a pause for one device only. Optional, so older files still load.
+    public var pausedUntil: Date?
 
     public init(address: String, name: String, kind: DeviceKind, managed: Bool, rule: DeviceRule? = nil) {
         self.address = normalizeAddress(address)
@@ -243,6 +245,22 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public func isPaused(at now: Date) -> Bool {
         guard let until = pausedUntil else { return false }
         return until > now
+    }
+
+    /// Paused globally or for this device.
+    public func isPaused(_ address: String, at now: Date) -> Bool {
+        if isPaused(at: now) { return true }
+        guard let until = device(address)?.pausedUntil else { return false }
+        return until > now
+    }
+
+    /// Stands for "until I resume": far enough away to never expire, and still a plain date in JSON.
+    public static let indefinitely = Date(timeIntervalSince1970: 32_503_680_000) // year 3000
+
+    /// The next `hour`:00 local time after `now` (tomorrow if that hour has passed today).
+    public static func next(hour: Int, after now: Date, calendar: Calendar = .current) -> Date {
+        let today = calendar.date(bySettingHour: hour, minute: 0, second: 0, of: now) ?? now
+        return today > now ? today : calendar.date(byAdding: .day, value: 1, to: today) ?? today
     }
 
     public func device(_ address: String) -> ManagedDevice? {

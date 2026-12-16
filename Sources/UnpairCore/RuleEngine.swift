@@ -178,6 +178,7 @@ public struct RuleEngine: Sendable {
 
         for d in devices where d.isConnected && !d.isLowEnergyOnly {
             guard let md = config.device(d.address), md.managed else { continue }
+            if let until = md.pausedUntil, until > s.now { continue }
             let rule = md.rule.sanitized(for: d.kind)
             guard rule.disconnect || rule.muteOutput else { continue }
             let eval = RuleEngine.evaluate(rule: rule, kind: d.kind, signals: s,
