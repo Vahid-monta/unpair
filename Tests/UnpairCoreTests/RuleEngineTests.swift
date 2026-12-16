@@ -365,6 +365,44 @@ struct EngineTests {
         #expect(engine.tick(signals: signals(at: 3700, idle: 3700), devices: [headphones()], config: cfg).count == 1)
     }
 
+    @Test func devicePauseOnlyAffectsThatDevice() {
+        var engine = RuleEngine()
+        var hp = managedHeadphones()
+        hp.pausedUntil = t0.addingTimeInterval(3600)
+        let other = ManagedDevice(address: keyboard, name: "Speaker", kind: .other, managed: true,
+                                  rule: DeviceRule(triggers: Triggers(macIdle: true), idleMinutes: 5))
+        let cfg = config(hp, other)
+        let speaker = DeviceSnapshot(address: keyboard, name: "Speaker", kind: .other, isConnected: true)
+        _ = engine.tick(signals: signals(at: 0), devices: [headphones(), speaker], config: cfg)
+        let a = engine.tick(signals: signals(at: 600, idle: 600), devices: [headphones(), speaker], config: cfg)
+        #expect(a.count == 1)
+        if case let .disconnect(address, _, _, _) = a.first { #expect(address == keyboard) }
+        #expect(cfg.isPaused(xm3, at: t0.addingTimeInterval(600)))
+        // Device pause over.
+        #expect(engine.tick(signals: signals(at: 3700, idle: 3700), devices: [headphones()], config: cfg).count == 1)
+    }
+
+    @Test func pauseHelpers() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "UTC")!
+        let evening = Date(timeIntervalSince1970: 1_800_000_000) // 2027-01-15 08:00 UTC
+        let morning = AppConfig.next(hour: 8, after: evening.addingTimeInterval(1), calendar: cal)
+        #expect(morning == evening.addingTimeInterval(86_400))
+        #expect(AppConfig.next(hour: 9, after: evening, calendar: cal) == evening.addingTimeInterval(3600))
+        #expect(!AppConfig(pausedUntil: AppConfig.indefinitely).isPaused(at: AppConfig.indefinitely))
+        #expect(AppConfig(pausedUntil: AppConfig.indefinitely).isPaused(at: Date()))
+    }
+
+    @Test func devicePauseSurvivesSaveAndOldFilesLoad() throws {
+        var hp = managedHeadphones()
+        hp.pausedUntil = Date(timeIntervalSince1970: 1_900_000_000)
+        let data = try JSONEncoder().encode(hp)
+        #expect(try JSONDecoder().decode(ManagedDevice.self, from: data) == hp)
+        // A v0.1 entry without the field still loads.
+        let old = #"{"address":"38-18-4c-e9-eb-2c","name":"XM3","kind":"audio","managed":true,"rule":{"triggers":{"macIdle":true,"noAudio":true,"lidClosed":false,"screenLocked":false}}}"#
+        #expect(try JSONDecoder().decode(ManagedDevice.self, from: Data(old.utf8)).pausedUntil == nil)
+    }
+
     @Test func cooldownPreventsRepeatedDisconnects() {
         var engine = RuleEngine()
         let cfg = config(managedHeadphones())

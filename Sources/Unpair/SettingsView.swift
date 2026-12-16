@@ -115,10 +115,25 @@ struct DeviceRuleEditor: View {
                         Text("\(device.kind.displayName) · \(device.address.uppercased()) · \(device.isConnected ? "Connected" : "Not connected")")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                        if let until = model.pausedUntil(device) {
+                            Text("Left alone \(AppModel.untilText(until))").font(.caption).foregroundStyle(.orange)
+                        }
                     }
                     Spacer()
                     if device.isConnected {
                         Button("Disconnect Now") { model.disconnectNow(device) }
+                    }
+                    if model.isManaged(device) {
+                        if model.pausedUntil(device) != nil {
+                            Button("Resume") { model.pause(device, until: nil) }
+                        } else {
+                            Menu("Leave Alone") {
+                                Button("For 1 Hour") { model.pause(device, until: Date().addingTimeInterval(3600)) }
+                                Button("Today") { model.pause(device, until: AppConfig.next(hour: 0, after: Date())) }
+                                Button("Until I Resume") { model.pause(device, until: AppConfig.indefinitely) }
+                            }
+                            .fixedSize()
+                        }
                     }
                 }
                 if device.isLowEnergyOnly {
@@ -294,7 +309,7 @@ struct GeneralPane: View {
             Section("Pause") {
                 if let until = model.config.pausedUntil, until > Date() {
                     HStack {
-                        Text("Paused until \(AppModel.timeFormatter.string(from: until))")
+                        Text("Paused \(AppModel.untilText(until))")
                         Spacer()
                         Button("Resume") { model.resume() }
                     }
@@ -302,7 +317,7 @@ struct GeneralPane: View {
                     HStack {
                         Text("Rules are active")
                         Spacer()
-                        Button("Pause for 1 Hour") { model.pause(for: 3600) }
+                        Menu("Pause") { PauseMenuItems(model: model) }.fixedSize()
                     }
                 }
             }

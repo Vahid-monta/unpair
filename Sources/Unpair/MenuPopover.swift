@@ -121,7 +121,16 @@ struct MenuPopover: View {
             if model.isPaused {
                 FooterButton(title: "Resume", symbol: "play.circle") { model.resume() }
             } else {
-                FooterButton(title: "Pause 1 h", symbol: "pause.circle") { model.pause(for: 3600) }
+                Menu {
+                    PauseMenuItems(model: model)
+                } label: {
+                    Label("Pause", systemImage: "pause.circle").font(.system(size: 12))
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 7)
             }
             FooterButton(title: "Check now", symbol: "arrow.clockwise") { model.tick() }
             Spacer()
@@ -139,7 +148,7 @@ struct StatusPill: View {
         let (text, color): (String, Color) = {
             if model.bluetoothAccess != .allowed { return ("Setup", .orange) }
             if let until = model.config.pausedUntil, until > Date() {
-                return ("Paused until \(AppModel.timeFormatter.string(from: until))", .orange)
+                return ("Paused \(AppModel.untilText(until))", .orange)
             }
             return ("\(model.pairedManagedCount) managed", .green)
         }()
@@ -206,6 +215,7 @@ struct PopoverDeviceRow: View {
     private func subtitle(managed: Bool) -> String {
         if device.isLowEnergyOnly { return "Bluetooth LE, not supported" }
         guard managed else { return device.isConnected ? "Connected, not managed" : "Not managed" }
+        if let until = model.pausedUntil(device) { return "Left alone \(AppModel.untilText(until))" }
         return model.managedDevice(for: device).rule.summary(for: device.kind, hasLid: model.hasLid)
     }
 
@@ -213,6 +223,17 @@ struct PopoverDeviceRow: View {
     private func accessibilityText(managed: Bool) -> String {
         let state = device.isConnected ? "connected" : "not connected"
         return "\(device.name), \(state), \(subtitle(managed: managed))"
+    }
+}
+
+/// Pause choices, shared by the popover and the settings window.
+struct PauseMenuItems: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        Button("For 1 Hour") { model.pause(for: 3600) }
+        Button("Until Tomorrow Morning") { model.pause(until: AppConfig.next(hour: 8, after: Date())) }
+        Button("Until I Resume") { model.pause(until: AppConfig.indefinitely) }
     }
 }
 
