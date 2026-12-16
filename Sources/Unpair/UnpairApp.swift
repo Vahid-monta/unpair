@@ -109,7 +109,11 @@ func printStatus() {
     for d in devices {
         let managed = config.device(d.address)?.managed == true ? "managed" : "-"
         let kind = (d.isLowEnergyOnly ? "ble" : d.kind.rawValue).padding(toLength: 5, withPad: " ", startingAt: 0)
-        let audio = s.deviceAudioRunning[d.address].map { $0 ? " audio-running" : " audio-idle" } ?? ""
+        var audio = s.deviceAudioRunning[d.address].map { $0 ? " audio-running" : " audio-idle" } ?? ""
+        if let holders = provider.audioHolders[d.address], !holders.isEmpty {
+            audio += " (" + holders.map { "\($0.name) [\($0.key)]" }.joined(separator: ", ") + ")"
+        }
+        if provider.unmatchedAudio.contains(d.address) { audio = " audio-unknown (no CoreAudio output, using fallback)" }
         print("  \(d.address)  \(kind)  \(d.isConnected ? "connected    " : "not connected")  \(managed)  \(d.name)\(audio)")
     }
 }

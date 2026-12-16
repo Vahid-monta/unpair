@@ -105,6 +105,14 @@ struct PresetTests {
         #expect(DeviceRule(triggers: Triggers()).summary(for: .other) == "No triggers")
     }
 
+    @Test func ignoredAudioAppsRoundTripAndOldRulesLoad() throws {
+        var r = DeviceRule.preset(.audio)
+        r.ignoredAudioApps = ["com.google.Chrome", "afplay"]
+        #expect(try JSONDecoder().decode(DeviceRule.self, from: JSONEncoder().encode(r)) == r)
+        let old = #"{"triggers":{"macIdle":true,"noAudio":true,"lidClosed":false,"screenLocked":false}}"#
+        #expect(try JSONDecoder().decode(DeviceRule.self, from: Data(old.utf8)).ignoredAudioApps.isEmpty)
+    }
+
     @Test func reconnectNeedsLockOrLidTrigger() {
         let r = DeviceRule(triggers: Triggers(macIdle: true), reconnectOnUnlock: true).sanitized(for: .audio)
         #expect(!r.reconnectOnUnlock)
