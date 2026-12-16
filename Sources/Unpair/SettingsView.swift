@@ -125,6 +125,14 @@ struct DeviceRuleEditor: View {
                     Toggle("Manage this device", isOn: Binding(
                         get: { model.isManaged(device) },
                         set: { model.setManaged(device, $0) }))
+                    // The rule, in one sentence, updated live as the options below change.
+                    Label(rule.summary(for: device.kind, hasLid: model.hasLid), systemImage: "text.alignleft")
+                        .font(.callout)
+                        .foregroundStyle(model.isManaged(device) ? .primary : .secondary)
+                    if !model.isManaged(device) {
+                        Text("Not managed yet. You can set the rule first; it applies once you switch Manage on.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
             }
 
@@ -147,9 +155,9 @@ struct DeviceRuleEditor: View {
                         Toggle("Lid is closed", isOn: binding(\.triggers.lidClosed))
                     }
                     Toggle("Screen is locked", isOn: binding(\.triggers.screenLocked))
-                    Picker("Fire when", selection: binding(\.match)) {
-                        Text("All of these hold").tag(TriggerMatch.all)
-                        Text("Any of these holds").tag(TriggerMatch.any)
+                    Picker("Act when", selection: binding(\.match)) {
+                        Text("All of these are true").tag(TriggerMatch.all)
+                        Text("Any of these is true").tag(TriggerMatch.any)
                     }
                     TimeWindowRow(window: binding(\.timeWindow))
                 } header: {
@@ -162,17 +170,27 @@ struct DeviceRuleEditor: View {
                             .font(.caption).foregroundStyle(.secondary)
                     } else if rule.triggers.isEmpty {
                         Text("No triggers enabled, this rule never fires.").font(.caption).foregroundStyle(.orange)
+                    } else if rule.canFireDuringPlayback(for: device.kind) {
+                        Text("This rule can disconnect while you are listening without touching the Mac. Add \"No audio playing\" with \"All of these are true\" to avoid that.")
+                            .font(.caption).foregroundStyle(.orange)
                     }
                 }
 
-                Section("Then") {
+                Section {
                     Toggle("Disconnect the device", isOn: binding(\.disconnect))
                     if device.kind == .audio {
                         Toggle("Mute Mac output", isOn: binding(\.muteOutput))
                             .help("Off by default. Mutes before disconnecting and again two seconds later, so the speakers stay silent. The previous mute state comes back when the device reconnects.")
                     }
                     if rule.triggers.lidClosed || rule.triggers.screenLocked {
-                        Toggle("Reconnect when unlocked", isOn: binding(\.reconnectOnUnlock))
+                        Toggle("Reconnect when I'm back", isOn: binding(\.reconnectOnUnlock))
+                            .help("After the screen is unlocked and the lid is open again.")
+                    }
+                } header: {
+                    Text("Then")
+                } footer: {
+                    if rule.doesNothing {
+                        Text("No action selected, this rule does nothing.").font(.caption).foregroundStyle(.orange)
                     }
                 }
 
@@ -189,7 +207,7 @@ struct DeviceRuleEditor: View {
                     }
                 }
             }
-            .disabled(!model.isManaged(device) || device.isLowEnergyOnly)
+            .disabled(device.isLowEnergyOnly)
         }
         .formStyle(.grouped)
         .navigationTitle(device.name)
@@ -197,7 +215,7 @@ struct DeviceRuleEditor: View {
 
     private func allowed(_ preset: RulePreset) -> Bool {
         switch device.kind {
-        case .audio: return true
+        case .audio: return preset == .audio
         case .input: return preset == .input
         case .other: return preset != .audio
         }
@@ -228,6 +246,9 @@ struct TimeWindowRow: View {
                 DatePicker("to", selection: Binding(
                     get: { Self.date(w.endMinute) },
                     set: { window?.endMinute = Self.minute($0) }), displayedComponents: .hourAndMinute)
+            }
+            if w.isAllDay {
+                Text("Same start and end: the rule applies all day.").font(.caption).foregroundStyle(.secondary)
             }
         }
     }

@@ -136,7 +136,7 @@ struct PopoverDeviceRow: View {
     private func subtitle(managed: Bool) -> String {
         if device.isLowEnergyOnly { return "Bluetooth LE, not supported" }
         guard managed else { return device.isConnected ? "Connected, not managed" : "Not managed" }
-        return model.managedDevice(for: device).rule.summary(for: device.kind)
+        return model.managedDevice(for: device).rule.summary(for: device.kind, hasLid: model.hasLid)
     }
 }
 
