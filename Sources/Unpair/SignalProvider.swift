@@ -21,6 +21,7 @@ final class SignalProvider {
                 perDevice[d.address] = AudioDevices.isRunningSomewhere(id)
             }
         }
+        let input = Self.nonBluetoothInput(builtInUsable: !inClamshellMode())
         return SystemSignals(
             now: now,
             userIdleSeconds: userIdleSeconds(),
@@ -28,7 +29,9 @@ final class SignalProvider {
             deviceAudioRunning: perDevice,
             lidClosed: lidClosed(),
             screenLocked: screenLocked(),
-            minuteOfDay: (comps.hour ?? 0) * 60 + (comps.minute ?? 0)
+            minuteOfDay: (comps.hour ?? 0) * 60 + (comps.minute ?? 0),
+            otherKeyboardAvailable: input.keyboard,
+            otherPointerAvailable: input.pointer
         )
     }
 
@@ -69,18 +72,80 @@ final class SignalProvider {
 
     // MARK: Lid and lock
 
-    private func clamshellState() -> Bool? {
+    private func rootDomainBool(_ key: String) -> Bool? {
         let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
         guard service != 0 else { return nil }
         defer { IOObjectRelease(service) }
-        return IORegistryEntryCreateCFProperty(service, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)?
+        return IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?
             .takeRetainedValue() as? Bool
     }
+
+    private func clamshellState() -> Bool? { rootDomainBool("AppleClamshellState") }
 
     /// Desktops (Mac mini, Studio, Pro, iMac) have no AppleClamshellState; the lid trigger is hidden there.
     func hasLid() -> Bool { clamshellState() != nil }
 
-    func lidClosed() -> Bool { clamshellState() ?? false }
+    /// The lid is closed and the Mac is going to sleep because of it. In clamshell mode (an external
+    /// display keeps the Mac awake) AppleClamshellCausesSleep is false: the lid is shut but the user is
+    /// working, often with the very keyboard and mouse a lid rule would drop, so that does not count.
+    func lidClosed() -> Bool {
+        guard clamshellState() == true else { return false }
+        return rootDomainBool("AppleClamshellCausesSleep") ?? true
+    }
+
+    /// Lid shut while an external display keeps the Mac awake: the built-in keyboard and trackpad are
+    /// out of reach. A shut lid that sleeps the Mac does not count, opening it brings them back.
+    func inClamshellMode() -> Bool {
+        clamshellState() == true && rootDomainBool("AppleClamshellCausesSleep") == false
+    }
+
+    /// Usable keyboard and pointer that are not Bluetooth: built-in ones (unless in clamshell mode), or
+    /// wired (USB) ones. Read from the IORegistry, which needs no Input Monitoring permission.
+    static func nonBluetoothInput(builtInUsable: Bool) -> (keyboard: Bool, pointer: Bool) {
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOHIDDevice"), &iterator) == KERN_SUCCESS
+        else { return (true, true) } // cannot tell: do not block rules
+        defer { IOObjectRelease(iterator) }
+        func value(_ s: io_object_t, _ key: String) -> Any? {
+            IORegistryEntryCreateCFProperty(s, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+        }
+        var keyboard = false
+        var pointer = false
+        while case let service = IOIteratorNext(iterator), service != 0 {
+            defer { IOObjectRelease(service) }
+            guard (value(service, "PrimaryUsagePage") as? Int) == 1,
+                  let usage = value(service, "PrimaryUsage") as? Int, usage == 2 || usage == 6 else { continue }
+            let builtIn = (value(service, "Built-In") as? Bool) ?? false
+            let transport = (value(service, "Transport") as? String) ?? ""
+            // Only built-in (reachable) or USB count; Bluetooth and virtual devices do not.
+            guard builtIn ? builtInUsable : transport == "USB" else { continue }
+            if usage == 6 { keyboard = true } else { pointer = true }
+        }
+        return (keyboard, pointer)
+    }
+
+    // MARK: Lid notifications
+
+    private var lidNotifyPort: IONotificationPortRef?
+    private var lidNotification: io_object_t = 0
+    private var onLidChange: (() -> Void)?
+
+    /// Calls `handler` on the main queue when the lid opens or closes, so a lid rule can act before sleep.
+    func observeLid(_ handler: @escaping () -> Void) {
+        onLidChange = handler
+        guard lidNotifyPort == nil else { return } // already registered: only the handler changes
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard service != 0, let port = IONotificationPortCreate(kIOMainPortDefault) else { return }
+        defer { IOObjectRelease(service) }
+        IONotificationPortSetDispatchQueue(port, .main)
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        let status = IOServiceAddInterestNotification(port, service, kIOGeneralInterest, { context, _, messageType, _ in
+            // kIOPMMessageClamshellStateChange = iokit_family_msg(sub_iokit_powermanagement, 0x100)
+            guard messageType == 0xE003_4100, let context else { return }
+            Unmanaged<SignalProvider>.fromOpaque(context).takeUnretainedValue().onLidChange?()
+        }, context, &lidNotification)
+        if status == KERN_SUCCESS { lidNotifyPort = port } else { IONotificationPortDestroy(port) }
+    }
 
     func screenLocked() -> Bool {
         if let notified = notifiedLocked { return notified }
@@ -177,34 +242,96 @@ enum AudioDevices {
     }
 }
 
-/// Mutes the current default output and remembers each device's previous mute state so it can be restored.
+/// Mutes the current default output and remembers what to put back, per device Unpair muted it for.
+/// The record is saved to disk, so a quit, crash or update never leaves the Mac muted for good.
 @MainActor
 final class OutputMuter {
-    /// Previous mute state per audio device UID, recorded the first time Unpair mutes that device.
-    private var previous: [String: Bool] = [:]
-    private var usedAppleScript: Bool?
+    /// Key for the system volume fallback (outputs without a mute control).
+    static let systemKey = "system-volume"
 
-    var hasSavedState: Bool { !previous.isEmpty || usedAppleScript != nil }
+    struct Saved: Codable, Equatable {
+        /// Mute state before Unpair touched this output.
+        var wasMuted: Bool
+        /// Devices (normalized addresses) whose rule muted it; restored when the last one is done.
+        var holders: Set<String>
+    }
 
-    func mute() {
+    private let stateURL: URL
+    /// Keyed by audio device UID, or `systemKey`.
+    private(set) var saved: [String: Saved]
+
+    init(stateURL: URL) {
+        self.stateURL = stateURL
+        let data = try? Data(contentsOf: stateURL)
+        saved = data.flatMap { try? JSONDecoder().decode([String: Saved].self, from: $0) } ?? [:]
+    }
+
+    /// Devices Unpair currently holds a mute for.
+    var holders: Set<String> { saved.values.reduce(into: Set()) { $0.formUnion($1.holders) } }
+
+    func mute(for address: String) {
+        let holder = normalizeAddress(address)
+        defer { persist() }
         if let id = AudioDevices.defaultOutput(), let uid = AudioDevices.uid(of: id), let wasMuted = AudioDevices.isMuted(id) {
-            if previous[uid] == nil { previous[uid] = wasMuted }
+            hold(uid, wasMuted: wasMuted, by: holder)
             if AudioDevices.setMuted(id, true) { return }
         }
         // Devices without a mute control: fall back to the system volume.
-        if usedAppleScript == nil { usedAppleScript = Self.osascript("output muted of (get volume settings)") == "true" }
+        if saved[Self.systemKey] == nil {
+            hold(Self.systemKey, wasMuted: Self.osascript("output muted of (get volume settings)") == "true", by: holder)
+        } else {
+            hold(Self.systemKey, wasMuted: false, by: holder)
+        }
         _ = Self.osascript("set volume with output muted")
     }
 
-    /// Puts back the mute state each device had before Unpair touched it.
-    func restore() {
-        let outputs = AudioDevices.outputs()
-        for (uid, wasMuted) in previous {
-            if let out = outputs.first(where: { $0.uid == uid }) { AudioDevices.setMuted(out.id, wasMuted) }
+    /// Puts back what `address` muted, once no other device still needs that output muted.
+    /// Returns true when anything was restored or released.
+    @discardableResult
+    func restore(for address: String) -> Bool {
+        let holder = normalizeAddress(address)
+        let keys = saved.filter { $0.value.holders.contains(holder) }.map(\.key)
+        guard !keys.isEmpty else { return false }
+        for key in keys {
+            saved[key]?.holders.remove(holder)
+            if saved[key]?.holders.isEmpty == true, let entry = saved.removeValue(forKey: key) { put(key, back: entry.wasMuted) }
         }
-        previous.removeAll()
-        if let wasMuted = usedAppleScript, !wasMuted { _ = Self.osascript("set volume without output muted") }
-        usedAppleScript = nil
+        persist()
+        return true
+    }
+
+    /// The user asked to unmute: put everything back.
+    func restoreAll() {
+        for (key, entry) in saved { put(key, back: entry.wasMuted) }
+        saved.removeAll()
+        persist()
+    }
+
+    /// The first holder records the state before Unpair; later holders only join.
+    private func hold(_ key: String, wasMuted: Bool, by holder: String) {
+        if saved[key] == nil { saved[key] = Saved(wasMuted: wasMuted, holders: []) }
+        saved[key]?.holders.insert(holder)
+    }
+
+    private func put(_ key: String, back wasMuted: Bool) {
+        if key == Self.systemKey {
+            if !wasMuted { _ = Self.osascript("set volume without output muted") }
+            return
+        }
+        if let out = AudioDevices.outputs().first(where: { $0.uid == key }) { AudioDevices.setMuted(out.id, wasMuted) }
+    }
+
+    private func persist() {
+        do {
+            if saved.isEmpty {
+                if FileManager.default.fileExists(atPath: stateURL.path) { try FileManager.default.removeItem(at: stateURL) }
+            } else {
+                try FileManager.default.createDirectory(at: stateURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try JSONEncoder().encode(saved).write(to: stateURL, options: .atomic)
+            }
+        } catch {
+            log.error("could not save mute state: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     private static func osascript(_ script: String) -> String {
