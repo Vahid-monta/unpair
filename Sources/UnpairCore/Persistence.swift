@@ -43,6 +43,45 @@ public struct ActivityLog: Codable, Equatable, Sendable {
     public mutating func clear() { events.removeAll() }
 }
 
+/// config.json could not be read exactly as written. Before the app saves anything, a copy of the
+/// original is kept at `backup`; when that copy could not be written, `backup` is nil and the app must
+/// not overwrite the file, so nothing the user configured is lost for good.
+public enum ConfigLoadProblem: Equatable, Sendable {
+    /// The file is not valid JSON or not a config at all; defaults are used.
+    case unreadable(backup: URL?)
+    /// Some device entries could not be read and were skipped.
+    case skippedDevices(count: Int, backup: URL?)
+    /// Written by a newer version of Unpair; read as far as possible.
+    case newerVersion(Int, backup: URL?)
+    /// Read, but some values were missing or unknown and fell back to defaults
+    /// (an older format, a hand edit, or a value this version does not know).
+    case adjusted(backup: URL?)
+
+    public var backup: URL? {
+        switch self {
+        case let .unreadable(url), let .skippedDevices(_, url), let .newerVersion(_, url), let .adjusted(url): return url
+        }
+    }
+
+    /// True when settings may have been lost, as opposed to a format update with defaults filled in.
+    public var isLossy: Bool {
+        if case .adjusted = self { return false }
+        return true
+    }
+
+    public var message: String {
+        let base: String
+        switch self {
+        case .unreadable: base = "Settings file could not be read, started with defaults"
+        case let .skippedDevices(count, _): base = "Skipped \(count) unreadable device setting(s)"
+        case let .newerVersion(v, _): base = "Settings were written by a newer Unpair (format \(v))"
+        case .adjusted: base = "Settings were updated to the current format"
+        }
+        guard let backup else { return "\(base). Could not back up the original, so it will not be overwritten" }
+        return "\(base). The original is saved as \(backup.lastPathComponent)"
+    }
+}
+
 /// Reads and writes config.json and activity.json in one directory
 /// (by default ~/Library/Application Support/Unpair).
 public struct ConfigStore: Sendable {
@@ -75,11 +114,45 @@ public struct ConfigStore: Sendable {
     }
 
     public func loadConfig() -> AppConfig {
-        guard let data = try? Data(contentsOf: configURL),
-              let config = try? ConfigStore.decoder().decode(AppConfig.self, from: data) else {
-            return AppConfig()
+        loadConfigReportingProblems().config
+    }
+
+    /// Loads config.json. A missing file gives defaults silently; anything that cannot be fully read
+    /// is copied to a timestamped backup first and reported, because the next save overwrites the file.
+    public func loadConfigReportingProblems(now: Date = Date()) -> (config: AppConfig, problem: ConfigLoadProblem?) {
+        guard let data = try? Data(contentsOf: configURL) else { return (AppConfig(), nil) }
+        guard let config = try? ConfigStore.decoder().decode(AppConfig.self, from: data) else {
+            return (AppConfig(), .unreadable(backup: backupConfig(data, now: now)))
         }
-        return config
+        let raw = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        if let version = raw["version"] as? Int, version > AppConfig.currentVersion {
+            return (config, .newerVersion(version, backup: backupConfig(data, now: now)))
+        }
+        let rawCount = (raw["devices"] as? [String: Any])?.count ?? 0
+        if rawCount > config.devices.count {
+            return (config, .skippedDevices(count: rawCount - config.devices.count, backup: backupConfig(data, now: now)))
+        }
+        // Any field that fell back to a default makes the re-encoded config differ from the file.
+        let reencoded = (try? ConfigStore.encoder().encode(config))
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any] ?? [:]
+        if !NSDictionary(dictionary: raw).isEqual(to: reencoded) {
+            return (config, .adjusted(backup: backupConfig(data, now: now)))
+        }
+        return (config, nil)
+    }
+
+    private func backupConfig(_ data: Data, now: Date) -> URL? {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "UTC")
+        f.dateFormat = "yyyyMMdd-HHmmss"
+        let url = directory.appendingPathComponent("config.backup-\(f.string(from: now)).json")
+        do {
+            try write(data, to: url)
+            return url
+        } catch {
+            return nil
+        }
     }
 
     public func save(_ config: AppConfig) throws {

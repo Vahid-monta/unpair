@@ -39,7 +39,16 @@ struct SettingsView: View {
                 if let device = model.devices.first(where: { $0.address == address }) {
                     DeviceRuleEditor(model: model, device: device).id(address)
                 } else {
-                    placeholder("Device is no longer paired")
+                    VStack(spacing: 10) {
+                        Text("Device is no longer paired").foregroundStyle(.secondary)
+                        if model.config.devices[address] != nil {
+                            Button("Forget Its Settings") {
+                                model.forget(address)
+                                selection.pane = .general
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             case .activity:
                 ActivityPane(model: model, selection: selection)
@@ -77,6 +86,9 @@ struct DeviceRow: View {
                 .help(device.isConnected ? "Connected" : "Not connected")
         }
         .padding(.vertical, 2)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(device.name), \(device.isConnected ? "connected" : "not connected"), "
+            + (device.isLowEnergyOnly ? "Bluetooth LE, not supported" : managed ? "managed" : "not managed"))
         .opacity(device.isLowEnergyOnly ? 0.45 : 1)
         .help(device.isLowEnergyOnly ? DeviceIcon.lowEnergyHelp : "")
     }
@@ -114,10 +126,25 @@ struct DeviceRuleEditor: View {
                         Text("\(device.kind.displayName) · \(device.address.uppercased()) · \(device.isConnected ? "Connected" : "Not connected")")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                        if let until = model.pausedUntil(device) {
+                            Text("Left alone \(AppModel.untilText(until))").font(.caption).foregroundStyle(.orange)
+                        }
                     }
                     Spacer()
                     if device.isConnected {
                         Button("Disconnect Now") { model.disconnectNow(device) }
+                    }
+                    if model.isManaged(device) {
+                        if model.pausedUntil(device) != nil {
+                            Button("Resume") { model.pause(device, until: nil) }
+                        } else {
+                            Menu("Leave Alone") {
+                                Button("For 1 Hour") { model.pause(device, until: Date().addingTimeInterval(3600)) }
+                                Button("Today") { model.pause(device, until: AppConfig.next(hour: 0, after: Date())) }
+                                Button("Until I Resume") { model.pause(device, until: AppConfig.indefinitely) }
+                            }
+                            .fixedSize()
+                        }
                     }
                 }
                 if device.isLowEnergyOnly {
@@ -127,6 +154,14 @@ struct DeviceRuleEditor: View {
                     Toggle("Manage this device", isOn: Binding(
                         get: { model.isManaged(device) },
                         set: { model.setManaged(device, $0) }))
+                    // The rule, in one sentence, updated live as the options below change.
+                    Label(rule.summary(for: device.kind, hasLid: model.hasLid), systemImage: "text.alignleft")
+                        .font(.callout)
+                        .foregroundStyle(model.isManaged(device) ? .primary : .secondary)
+                    if !model.isManaged(device) {
+                        Text("Not managed yet. You can set the rule first; it applies once you switch Manage on.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
             }
 
@@ -137,6 +172,7 @@ struct DeviceRuleEditor: View {
                     }
                     if device.kind == .audio {
                         Toggle("No audio playing", isOn: binding(\.triggers.noAudio))
+                        AudioHoldersRow(model: model, device: device)
                     }
                     if device.kind != .input {
                         Picker("For at least", selection: binding(\.idleMinutes)) {
@@ -147,34 +183,43 @@ struct DeviceRuleEditor: View {
                     }
                     if model.hasLid {
                         Toggle("Lid is closed", isOn: binding(\.triggers.lidClosed))
+                            .help("Only when closing the lid puts the Mac to sleep. In clamshell mode, with an external display, the lid does not count.")
                     }
                     Toggle("Screen is locked", isOn: binding(\.triggers.screenLocked))
-                    Picker("Fire when", selection: binding(\.match)) {
-                        Text("All of these hold").tag(TriggerMatch.all)
-                        Text("Any of these holds").tag(TriggerMatch.any)
+                    Picker("Act when", selection: binding(\.match)) {
+                        Text("All of these are true").tag(TriggerMatch.all)
+                        Text("Any of these is true").tag(TriggerMatch.any)
                     }
                     TimeWindowRow(window: binding(\.timeWindow))
                 } header: {
                     Text("When")
                 } footer: {
                     if device.kind == .input {
-                        Text(model.hasLid
-                             ? "Input devices only use lid and lock triggers, so you can always wake the Mac with them."
-                             : "Input devices only use the lock trigger, so you can always wake the Mac with them.")
+                        Text("Input devices never use the idle trigger, and Unpair never disconnects the last keyboard or pointing device you could unlock the Mac with: if nothing built in or wired is available, the rule waits.")
                             .font(.caption).foregroundStyle(.secondary)
                     } else if rule.triggers.isEmpty {
                         Text("No triggers enabled, this rule never fires.").font(.caption).foregroundStyle(.orange)
+                    } else if rule.canFireDuringPlayback(for: device.kind) {
+                        Text("This rule can disconnect while you are listening without touching the Mac. Add \"No audio playing\" with \"All of these are true\" to avoid that.")
+                            .font(.caption).foregroundStyle(.orange)
                     }
                 }
 
-                Section("Then") {
+                Section {
                     Toggle("Disconnect the device", isOn: binding(\.disconnect))
                     if device.kind == .audio {
                         Toggle("Mute Mac output", isOn: binding(\.muteOutput))
-                            .help("Off by default. Mutes before disconnecting and again two seconds later, so the speakers stay silent. The previous mute state comes back when the device reconnects.")
+                            .help("Off by default. Mutes before disconnecting and again two seconds later, so the speakers stay silent. The previous mute state comes back when you are back at the Mac or the device reconnects.")
                     }
                     if rule.triggers.lidClosed || rule.triggers.screenLocked {
-                        Toggle("Reconnect when unlocked", isOn: binding(\.reconnectOnUnlock))
+                        Toggle("Reconnect when I'm back", isOn: binding(\.reconnectOnUnlock))
+                            .help("After the screen is unlocked and the lid is open again.")
+                    }
+                } header: {
+                    Text("Then")
+                } footer: {
+                    if rule.doesNothing {
+                        Text("No action selected, this rule does nothing.").font(.caption).foregroundStyle(.orange)
                     }
                 }
 
@@ -191,7 +236,7 @@ struct DeviceRuleEditor: View {
                     }
                 }
             }
-            .disabled(!model.isManaged(device) || device.isLowEnergyOnly)
+            .disabled(device.isLowEnergyOnly)
         }
         .formStyle(.grouped)
         .navigationTitle(device.name)
@@ -199,9 +244,40 @@ struct DeviceRuleEditor: View {
 
     private func allowed(_ preset: RulePreset) -> Bool {
         switch device.kind {
-        case .audio: return true
+        case .audio: return preset == .audio
         case .input: return preset == .input
         case .other: return preset != .audio
+        }
+    }
+}
+
+/// Shows which apps keep the device's audio open, with a way to ignore them for "No audio playing".
+struct AudioHoldersRow: View {
+    @ObservedObject var model: AppModel
+    let device: DeviceSnapshot
+
+    var body: some View {
+        let ignored = model.managedDevice(for: device).rule.ignoredAudioApps
+        let holders = (model.audioHolders[device.address] ?? []).filter { !ignored.contains($0.key) }
+        if model.unmatchedAudio.contains(device.address) {
+            Text("Unpair cannot see this device's own audio output, so it uses the Mac's default output instead.")
+                .font(.caption).foregroundStyle(.orange)
+        }
+        ForEach(Array(Set(holders)).sorted { $0.name < $1.name }, id: \.self) { holder in
+            HStack {
+                Text("Audio open in \(holder.name)").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("Ignore") { model.setAudioApp(holder.key, ignored: true, for: device) }
+                    .controlSize(.small)
+                    .help("\(holder.name) keeps a stream open even when silent? Ignore it so \"No audio playing\" can hold.")
+            }
+        }
+        ForEach(ignored, id: \.self) { key in
+            HStack {
+                Text("Ignoring \(key)").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("Stop Ignoring") { model.setAudioApp(key, ignored: false, for: device) }.controlSize(.small)
+            }
         }
     }
 }
@@ -230,6 +306,9 @@ struct TimeWindowRow: View {
                 DatePicker("to", selection: Binding(
                     get: { Self.date(w.endMinute) },
                     set: { window?.endMinute = Self.minute($0) }), displayedComponents: .hourAndMinute)
+            }
+            if w.isAllDay {
+                Text("Same start and end: the rule applies all day.").font(.caption).foregroundStyle(.secondary)
             }
         }
     }
@@ -280,7 +359,7 @@ struct GeneralPane: View {
             Section("Pause") {
                 if let until = model.config.pausedUntil, until > Date() {
                     HStack {
-                        Text("Paused until \(AppModel.timeFormatter.string(from: until))")
+                        Text("Paused \(AppModel.untilText(until))")
                         Spacer()
                         Button("Resume") { model.resume() }
                     }
@@ -288,7 +367,7 @@ struct GeneralPane: View {
                     HStack {
                         Text("Rules are active")
                         Spacer()
-                        Button("Pause for 1 Hour") { model.pause(for: 3600) }
+                        Menu("Pause") { PauseMenuItems(model: model) }.fixedSize()
                     }
                 }
             }
@@ -297,7 +376,13 @@ struct GeneralPane: View {
                     LabeledContent("Mac idle", value: "\(Int(s.userIdleSeconds / 60)) min")
                     LabeledContent("Default output running", value: s.audioPlaying ? "Yes" : "No")
                     ForEach(model.devices.filter { s.deviceAudioRunning[$0.address] != nil }) { d in
-                        LabeledContent("\(d.name) audio", value: s.deviceAudioRunning[d.address] == true ? "Running" : "Idle")
+                        let names = (model.audioHolders[d.address] ?? []).map(\.name)
+                        LabeledContent("\(d.name) audio", value: s.deviceAudioRunning[d.address] == true
+                                       ? (names.isEmpty ? "Running" : "Running (\(names.joined(separator: ", ")))")
+                                       : (names.isEmpty ? "Idle" : "Idle (ignoring \(names.joined(separator: ", ")))"))
+                    }
+                    ForEach(model.devices.filter { model.unmatchedAudio.contains($0.address) }) { d in
+                        LabeledContent("\(d.name) audio", value: "Not found, using default output")
                     }
                     if model.hasLid {
                         LabeledContent("Lid", value: s.lidClosed ? "Closed" : "Open")
@@ -307,7 +392,8 @@ struct GeneralPane: View {
                 if let last = model.lastCheck {
                     LabeledContent("Last check", value: AppModel.timeFormatter.string(from: last))
                 }
-                LabeledContent("Checks every", value: "\(Int(model.config.checkIntervalSeconds)) s")
+                LabeledContent("Checks every", value: "\(Int(max(15, model.config.checkIntervalSeconds))) s")
+                    .help("Also right away on lock, unlock and device connections. Set checkIntervalSeconds in config.json and restart Unpair to change it.")
                 HStack {
                     Spacer()
                     Button("Check Now") { model.tick() }
@@ -315,6 +401,20 @@ struct GeneralPane: View {
                         NSWorkspace.shared.activateFileViewerSelecting([model.store.configURL])
                     }
                 }
+            }
+            if !model.stalePairings.isEmpty {
+                Section("No longer paired") {
+                    ForEach(model.stalePairings, id: \.address) { md in
+                        HStack {
+                            Text(md.name)
+                            Spacer()
+                            Button("Forget") { model.forget(md.address) }
+                        }
+                    }
+                }
+            }
+            Section("About") {
+                LabeledContent("Version", value: model.versionText)
             }
             Section("Privacy") {
                 Text("Unpair never uses the network and never turns Bluetooth off, so Find My and Apple Watch unlock keep working. Settings and the activity log stay in ~/Library/Application Support/Unpair.")

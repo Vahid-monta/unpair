@@ -23,6 +23,17 @@ struct MenuPopover: View {
                 Divider().opacity(0.5)
                 RecentDrops(model: model)
             }
+            if model.mutedByUnpair {
+                Divider().opacity(0.5)
+                HStack(spacing: 8) {
+                    Image(systemName: "speaker.slash").foregroundStyle(.secondary)
+                    Text("Unpair muted the Mac").font(.system(size: 12))
+                    Spacer()
+                    Button("Unmute") { model.unmute() }.controlSize(.small)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+            }
             Divider().opacity(0.5)
             footer
         }
@@ -31,7 +42,7 @@ struct MenuPopover: View {
 
     private var header: some View {
         HStack(spacing: 8) {
-            Text("Unpair").font(.system(size: 13, weight: .semibold))
+            Text("Unpair").font(.headline)
             StatusPill(model: model)
             Spacer()
             IconButton(symbol: "gearshape", help: "Settings") { openSettings(nil) }
@@ -40,24 +51,73 @@ struct MenuPopover: View {
         .padding(.vertical, 10)
     }
 
+    /// Managed and connected devices are what people act on; the rest (old headphones, cars, other Macs,
+    /// Bluetooth LE devices) goes into a collapsed group so the list stays short.
+    private var primaryDevices: [DeviceSnapshot] {
+        model.devices.filter { model.isManaged($0) || ($0.isConnected && !$0.isLowEnergyOnly) }
+            .sorted { model.isManaged($0) && !model.isManaged($1) }
+    }
+
+    private var otherDevices: [DeviceSnapshot] {
+        let shown = Set(primaryDevices.map(\.address))
+        return model.devices.filter { !shown.contains($0.address) }
+    }
+
     private var deviceList: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text("DEVICES")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 14)
-                .padding(.top, 8)
-                .padding(.bottom, 2)
-            if model.devices.isEmpty {
-                Text("No paired Bluetooth devices")
-                    .font(.callout).foregroundStyle(.secondary)
-                    .padding(14)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 2) {
+                sectionTitle("DEVICES")
+                if model.devices.isEmpty {
+                    Text("No paired Bluetooth devices")
+                        .font(.callout).foregroundStyle(.secondary)
+                        .padding(14)
+                } else if primaryDevices.isEmpty {
+                    Text("Nothing connected or managed. Turn a device on, or switch one on below.")
+                        .font(.callout).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 14).padding(.vertical, 6)
+                }
+                ForEach(primaryDevices) { device in
+                    PopoverDeviceRow(model: model, device: device) { openSettings(device.address) }
+                }
+                if !otherDevices.isEmpty {
+                    Button {
+                        model.showOtherDevices.toggle()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: model.showOtherDevices ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 9, weight: .semibold))
+                            Text("Other devices (\(otherDevices.count))")
+                        }
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 14).padding(.vertical, 4)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(model.showOtherDevices ? "Hide other devices" : "Show \(otherDevices.count) other devices")
+                    if model.showOtherDevices {
+                        ForEach(otherDevices) { device in
+                            PopoverDeviceRow(model: model, device: device) { openSettings(device.address) }
+                        }
+                    }
+                }
             }
-            ForEach(model.devices) { device in
-                PopoverDeviceRow(model: model, device: device) { openSettings(device.address) }
-            }
+            .padding(.bottom, 6)
         }
-        .padding(.bottom, 6)
+        // Grow with the content, but never past roughly half a laptop screen: the footer stays visible.
+        .frame(maxHeight: 420)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func sectionTitle(_ text: String) -> some View {
+        Text(text)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .accessibilityAddTraits(.isHeader)
+            .padding(.horizontal, 14)
+            .padding(.top, 8)
+            .padding(.bottom, 2)
     }
 
     private var footer: some View {
@@ -65,7 +125,16 @@ struct MenuPopover: View {
             if model.isPaused {
                 FooterButton(title: "Resume", symbol: "play.circle") { model.resume() }
             } else {
-                FooterButton(title: "Pause 1 h", symbol: "pause.circle") { model.pause(for: 3600) }
+                Menu {
+                    PauseMenuItems(model: model)
+                } label: {
+                    Label("Pause", systemImage: "pause.circle").font(.system(size: 12))
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 7)
             }
             FooterButton(title: "Check now", symbol: "arrow.clockwise") { model.tick() }
             Spacer()
@@ -83,13 +152,13 @@ struct StatusPill: View {
         let (text, color): (String, Color) = {
             if model.bluetoothAccess != .allowed { return ("Setup", .orange) }
             if let until = model.config.pausedUntil, until > Date() {
-                return ("Paused until \(AppModel.timeFormatter.string(from: until))", .orange)
+                return ("Paused \(AppModel.untilText(until))", .orange)
             }
-            return ("\(model.managedCount) managed", .green)
+            return ("\(model.pairedManagedCount) managed", .green)
         }()
         HStack(spacing: 4) {
-            Circle().fill(color).frame(width: 6, height: 6)
-            Text(text).font(.system(size: 11)).foregroundStyle(.secondary)
+            Circle().fill(color).frame(width: 6, height: 6).accessibilityHidden(true)
+            Text(text).font(.subheadline).foregroundStyle(.secondary)
         }
         .padding(.horizontal, 7)
         .padding(.vertical, 2)
@@ -105,34 +174,44 @@ struct PopoverDeviceRow: View {
     var body: some View {
         let managed = model.isManaged(device)
         HStack(spacing: 10) {
-            Image(systemName: DeviceIcon.symbolName(for: device))
-                .font(.system(size: 14))
-                .frame(width: 22)
-                .foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 5) {
-                    Text(device.name).font(.system(size: 13)).lineLimit(1)
-                    if device.isConnected {
-                        Circle().fill(Color.green).frame(width: 6, height: 6).help("Connected")
+            // A real button (not a tap gesture) so VoiceOver and Full Keyboard Access can open the editor.
+            Button(action: edit) {
+                HStack(spacing: 10) {
+                    Image(systemName: DeviceIcon.symbolName(for: device))
+                        .font(.body)
+                        .frame(width: 22)
+                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 5) {
+                            Text(device.name).font(.body).lineLimit(1)
+                            if device.isConnected {
+                                Image(systemName: "circle.fill")
+                                    .font(.system(size: 6))
+                                    .foregroundStyle(.green)
+                                    .help("Connected")
+                            }
+                        }
+                        Text(subtitle(managed: managed))
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
+                    Spacer(minLength: 6)
                 }
-                Text(subtitle(managed: managed))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                .contentShape(Rectangle())
             }
-            Spacer(minLength: 6)
-            Toggle("", isOn: Binding(get: { managed }, set: { model.setManaged(device, $0) }))
+            .buttonStyle(.plain)
+            .disabled(device.isLowEnergyOnly)
+            .accessibilityLabel(accessibilityText(managed: managed))
+            .accessibilityHint(device.isLowEnergyOnly ? "" : "Opens the rule for this device")
+            Toggle("Manage \(device.name)", isOn: Binding(get: { managed }, set: { model.setManaged(device, $0) }))
                 .toggleStyle(.switch)
                 .controlSize(.mini)
                 .labelsHidden()
                 .disabled(device.isLowEnergyOnly)
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 14)
         .padding(.vertical, 5)
-        .padding(.horizontal, 4)
-        .contentShape(Rectangle())
-        .onTapGesture { if !device.isLowEnergyOnly { edit() } }
         .opacity(device.isLowEnergyOnly ? 0.45 : 1)
         .help(device.isLowEnergyOnly ? DeviceIcon.lowEnergyHelp : "Click to edit the rule for \(device.name)")
     }
@@ -140,7 +219,25 @@ struct PopoverDeviceRow: View {
     private func subtitle(managed: Bool) -> String {
         if device.isLowEnergyOnly { return "Bluetooth LE, not supported" }
         guard managed else { return device.isConnected ? "Connected, not managed" : "Not managed" }
-        return model.managedDevice(for: device).rule.summary(for: device.kind)
+        if let until = model.pausedUntil(device) { return "Left alone \(AppModel.untilText(until))" }
+        return model.managedDevice(for: device).rule.summary(for: device.kind, hasLid: model.hasLid)
+    }
+
+    /// Connection state is shown by a green dot; say it in words for VoiceOver.
+    private func accessibilityText(managed: Bool) -> String {
+        let state = device.isConnected ? "connected" : "not connected"
+        return "\(device.name), \(state), \(subtitle(managed: managed))"
+    }
+}
+
+/// Pause choices, shared by the popover and the settings window.
+struct PauseMenuItems: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        Button("For 1 Hour") { model.pause(for: 3600) }
+        Button("Until Tomorrow Morning") { model.pause(until: AppConfig.next(hour: 8, after: Date())) }
+        Button("Until I Resume") { model.pause(until: AppConfig.indefinitely) }
     }
 }
 
@@ -174,9 +271,9 @@ struct BluetoothOnboarding: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Label("Bluetooth access", systemImage: "lock.shield")
-                .font(.system(size: 13, weight: .semibold))
+                .font(.headline)
             Text(model.bluetoothAccess == .denied
-                 ? "Unpair is not allowed to use Bluetooth. Turn it on for Unpair in Privacy & Security, then reopen the app."
+                 ? "Unpair is not allowed to use Bluetooth. Turn it on for Unpair in Privacy & Security; Unpair picks it up when you come back."
                  : "Unpair needs Bluetooth access to see your paired devices and disconnect the ones you choose. It never turns Bluetooth off.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
@@ -208,12 +305,13 @@ struct IconButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 13))
+                .font(.body)
                 .frame(width: 24, height: 22)
                 .contentShape(Rectangle())
         }
         .buttonStyle(PressableStyle())
         .help(help)
+        .accessibilityLabel(help)
     }
 }
 
@@ -225,7 +323,7 @@ struct FooterButton: View {
     var body: some View {
         Button(action: action) {
             Label(title, systemImage: symbol)
-                .font(.system(size: 12))
+                .font(.callout)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 4)
                 .contentShape(Rectangle())
