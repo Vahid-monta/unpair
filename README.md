@@ -56,7 +56,7 @@ Bluetooth Low Energy only devices are listed but greyed out: disconnecting them 
 
 ## Install
 
-Requires macOS 13 or newer, Apple silicon or Intel.
+Requires macOS 13 or newer, Apple silicon or Intel (the release zip is a universal app).
 
 ### Homebrew (recommended)
 
@@ -78,7 +78,7 @@ make test       # rule engine tests
 make install    # builds build/Unpair.app, copies it to ~/Applications, opens it
 ```
 
-`make app` only builds `build/Unpair.app`, `make zip` also makes a release zip, `make uninstall` removes the app.
+`make app` only builds `build/Unpair.app` (universal; `ARCHS= make app` builds for this Mac only), `make zip` also makes a release zip, `make uninstall` removes the app.
 
 ### Download
 
@@ -94,7 +94,7 @@ make install    # builds build/Unpair.app, copies it to ~/Applications, opens it
 
 Because builds are ad-hoc signed, macOS may not recognise an updated build as the same app. After an update it can ask for Bluetooth access again and you may have to switch launch at login off and on.
 
-`unpair --status` (Homebrew) or `Unpair.app/Contents/MacOS/Unpair --status` prints what Unpair sees: idle time, audio, lid, lock and every paired device. Decisions are logged to the unified log:
+`unpair --version` prints the version. `unpair --status` (Homebrew) or `Unpair.app/Contents/MacOS/Unpair --status` prints what Unpair sees: idle time, audio, lid, lock and every paired device. Decisions are logged to the unified log:
 
 ```sh
 log show --last 1h --predicate 'subsystem == "io.github.vahid-almasi.unpair"'
@@ -121,7 +121,7 @@ The rule engine (`Sources/UnpairCore`) is plain Swift with no system calls and i
 
 ## Uninstall
 
-Quit Unpair from its menu, switch off launch at login first if you enabled it, then `make uninstall` or delete `~/Applications/Unpair.app` (and `brew uninstall unpair` if you used Homebrew). Remove `~/Library/Application Support/Unpair/` to delete settings.
+Quit Unpair from its menu and switch off launch at login (`unpair --unregister-login-item` with Homebrew, or the switch in Settings). Then run `make uninstall`, which also does that step, or delete `~/Applications/Unpair.app` (and run `brew uninstall unpair` if you used Homebrew). Remove `~/Library/Application Support/Unpair/` to delete settings.
 
 ## Development
 
